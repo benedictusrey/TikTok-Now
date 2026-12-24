@@ -996,13 +996,41 @@ pub(crate) fn open_downloader_window_internal(
         || clean_theme.is_some()
     {
         let probe_state = app.state::<downloader::DownloaderProbeState>();
+        let pending_url = clean_url.clone().unwrap_or_default();
+        let pending_payload = clean_payload.clone();
+        let ready_post = downloader::prefetch_cache_key(&pending_url, pending_payload.as_deref())
+            .and_then(|k| probe_state.get_ready_prefetch(&k));
         probe_state.set_pending_open(Some(downloader::PendingDownloadOpen {
-            url: clean_url.unwrap_or_default(),
-            payload_json: clean_payload,
+            url: pending_url.clone(),
+            payload_json: pending_payload.clone(),
             item_index,
             item_hint: clean_hint,
             theme: clean_theme,
+            prefetched_post: ready_post.clone(),
         }));
+        // Kick off auto-inspect immediately in parallel with window creation/focus
+        // so the post is often already resolved before downloader.html finishes mounting.
+        if ready_post.is_none() && (!pending_url.is_empty() || pending_payload.is_some()) {
+            if let Some(key) =
+                downloader::prefetch_cache_key(&pending_url, pending_payload.as_deref())
+            {
+                if let Some(tx) = probe_state.begin_prefetch(&key) {
+                    let app_bg = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let st = app_bg.state::<downloader::DownloaderProbeState>();
+                        let res = downloader::inspect_tiktok_post_http_uncached(
+                            &app_bg,
+                            &st,
+                            MAIN_WINDOW_LABEL,
+                            pending_url,
+                            pending_payload,
+                        )
+                        .await;
+                        st.finish_prefetch(&key, tx, res);
+                    });
+                }
+            }
+        }
     }
 
     let main_monitor = app
@@ -1035,6 +1063,7 @@ pub(crate) fn open_downloader_window_internal(
     // DEFAULT_WEBVIEW_BROWSER_ARGS so it never collides with "main"'s default
     // userDataFolder (which preserves existing TikTok login cookies).
     let downloader_data_dir = downloader_data_directory(app)?;
+    let saved_settings = app.state::<settings::SettingsState>().get();
     let dl_visible_now = cfg!(target_os = "linux");
     let _built_dl_win = WebviewWindowBuilder::new(
         app,
@@ -1042,6 +1071,7 @@ pub(crate) fn open_downloader_window_internal(
         WebviewUrl::App("downloader.html".into()),
     )
     .title("TikTok-Now Downloader")
+    .decorations(!saved_settings.borderless_titlebar)
     .inner_size(DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT)
     .min_inner_size(DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT)
     .resizable(true)
@@ -1229,10 +1259,19 @@ async fn update_settings(
     settings_state.set(next.clone());
 
     let mut requires_restart = false;
-    if prev.borderless_titlebar != next.borderless_titlebar
-        && window.set_decorations(!next.borderless_titlebar).is_err()
-    {
-        requires_restart = true;
+    if prev.borderless_titlebar != next.borderless_titlebar {
+        if window.set_decorations(!next.borderless_titlebar).is_err() {
+            requires_restart = true;
+        }
+        if let Some(dl_win) = app.get_webview_window(DOWNLOADER_WINDOW_LABEL) {
+            if dl_win.set_decorations(!next.borderless_titlebar).is_err() {
+                requires_restart = true;
+            }
+            let _ = dl_win.eval(format!(
+                "if (window.__ttnowSetBorderless) window.__ttnowSetBorderless({});",
+                next.borderless_titlebar
+            ));
+        }
     }
     if prev.mute_app_audio != next.mute_app_audio {
         #[cfg(windows)]

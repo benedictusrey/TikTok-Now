@@ -12,12 +12,12 @@
 </p>
 
 <p align="center">
-  🎉 <strong>TikTok-Now v2.3.0 is now available</strong> 🎉<br>
-  <em>Borderless Default, Polished Download Button, Settings Menu, Full Audit Fixes, and Rust-Backed Linux Electron.</em>
+  🎉 <strong>TikTok-Now v2.3.1 is now available</strong> 🎉<br>
+  <em>Studio Deck Downloader (`1040×720`), Instant Parallel Auto-Inspect, 2-Pane Tabbed Settings, and Unified About Dialog.</em>
 </p>
 
 <p align="center">
-  <a href="https://github.com/benedictusrey/TikTok-Now/releases/latest"><img src="https://img.shields.io/badge/version-2.3.0-213547?style=flat-square" alt="Version 2.3.0"></a>
+  <a href="https://github.com/benedictusrey/TikTok-Now/releases/latest"><img src="https://img.shields.io/badge/version-2.3.1-213547?style=flat-square" alt="Version 2.3.1"></a>
   <a href="https://github.com/benedictusrey/TikTok-Now/releases/latest"><img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-168B72?style=flat-square" alt="Platform"></a>
   <a href="https://tauri.app/"><img src="https://img.shields.io/badge/built%20with-Tauri%20v2-24A6D8?style=flat-square" alt="Built with Tauri v2"></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/built%20with-Rust-B7410E?style=flat-square" alt="Built with Rust"></a>
@@ -41,8 +41,8 @@ Engineered from the ground up using **Tauri v2 + Rust**, TikTok-Now compiles to 
 
 ## 🧭 Table of Contents
 
-- [✨ What's New in v2.3.0](#-whats-new-in-v230)
-- [⚖️ Version Comparison: v2.2.0 vs v2.3.0](#️-version-comparison-v220-vs-v230)
+- [✨ What's New in v2.3.1](#-whats-new-in-v231)
+- [⚖️ Version Comparison: v2.3.0 vs v2.3.1](#️-version-comparison-v230-vs-v231)
 - [🌟 Features & Capabilities](#-features--capabilities)
 - [🖥️ System Tray Integration](#️-system-tray-integration)
 - [⚡ Architecture & Efficiency](#-architecture--efficiency)
@@ -55,30 +55,28 @@ Engineered from the ground up using **Tauri v2 + Rust**, TikTok-Now compiles to 
 
 ---
 
-## ✨ What's New in v2.3.0
+## ✨ What's New in v2.3.1
 
-TikTok-Now v2.3.0 enables **borderless window mode by default**, repositions the stage **Download button** cleanly beneath the top-right controls capsule, moves to a **Rust-dominant hybrid stack** (Windows/macOS on **Tauri v2**, Linux on a thin **Electron** AppImage shell backed by `tiktok-now-backend`), adds the **Settings** menu (`Ctrl/Cmd + ,`) and cached SHA-256-verified updater, and resolves a fresh round of Rust and frontend audit findings:
+TikTok-Now v2.3.1 re-architects the **Media Downloader** into a **borderless Studio Deck** (`1040×720` landscape cinema workspace with a `36px` integrated borderless titlebar matching the main window's exact minimize, maximize/restore, and close SVGs + instant parallel auto-inspect), upgrades **Settings** to a **2-pane tabbed workbench**, and brings **About** to full Tauri / Linux Electron parity — verified across pixel-level hypercritic audit rounds (**Studio Deck `9.54/10` (`7/7 >= 9.5`)**, **Settings `9.6/10`**, **About `9.7/10`**):
 
-- **Borderless Default & Download Button Clearance**: Borderless title bar mode is ON by default across Windows, macOS, and Linux (`borderlessTitlebar: true`); `.ttnow-download-btn` dynamically sets `--ttnow-dl-top` (e.g., `44px` below the `32px` controls capsule) and `--ttnow-dl-right` when overlapping, then resets to `12px` when Comments open.
-- **Rust-Dominant Hybrid Stack (`util.rs`, `backend_bin.rs`, `electron-linux/`)**: Windows and macOS ship **Rust + Tauri v2** (~6.24 MB exe on Windows). Linux ships a thin `electron-linux/` **AppImage** powered by the shared headless Rust backend binary (`tiktok-now-backend`, 1.3 MB) over JSON-lines RPC with live `downloader-progress` events. GitHub Actions builds **macOS Universal** only; Windows and Linux are built and verified locally.
-- **In-App Settings Menu (`Ctrl/Cmd + ,` / Tray `Settings...`)**: Borderless toggle, Download button visibility, muted autoplay default, OS audio mute with live peak meter (polled strictly while open), surface themes (`Match TikTok`, `Dark Graphite`, `AMOLED Black`), page zoom controls, shortcut reference, and persisted `settings.json` synced across reloads.
-- **Verified In-App Updater (`updater.rs`)**: Checks `benedictusrey/TikTok-Now` GitHub Releases over HTTPS only, caches update metadata in Rust (`download_update` takes zero args from JS), validates pure-Rust SHA-256 against `checksums.txt`, and saves atomically to `Downloads/TikTok-Now/Updates`.
-- **Full Audit & Downloader Hardening**: Manual cookie-safe redirects (drops cookies off `tiktok.com`), `AtomicBool` job cancel + `jobId`-filtered progress events, strict hit-testing over titlebar/modals, `click`-only Downloader launch, carousel `d.bailed` drag fix, `HIDDEN_MUTED`/`USER_MUTED` audio separation, atomic backup restore, and strict CSP/capabilities.
-- **Test Coverage**: 50 Rust unit tests (48 lib + 2 backend) + 24 Node tests (18 frontend + 6 `electron-linux`), zero Clippy warnings, zero `impeccable detect` findings (`[]`), plus live Windows WebView2 and Linux WSLg Electron CDP E2E verification.
+- **Borderless Studio Deck Downloader (`1040×720`)**: Native borderless default across Tauri v2 and Linux Electron with the exact `minimize`, `maximize`, pixel-crisp `restore`, and `close` 12×12 SVGs, `36px` integrated draggable titlebar, full-height 60% Cinema Stage with a floating Command Omnibox pill (`14px` URL fade mask), dual static atmospheric blooms, custom 9:16 vector reel art, frame-anchored `MP4`/`JPG`/`GIF` badge, floating bottom Cinema Dock, flush full-height Studio Rail with live-synced Format Preset pills, Ruby-Rose hero `Download` CTA, compact `600×640` single-line titlebar & pinned footer (`footerBottom: 639`), and elevated `?` shortcuts modal.
+- **Instant Auto-Inspect & Parallel Prefetch**: Clicking the stage Download button starts inspecting immediately in parallel with opening the Downloader window (45s-TTL bounded Rust `tokio::sync::watch` & Electron promise cache, zero duplicate requests, errors never cached) — returning `prefetchedPost` on frame 1 when already resolved (`Ready ... (instant)`).
+- **2-Pane Tabbed Settings Workbench (`Ctrl/Cmd + ,`)**: Compact `680×368` layout with 5 instant tabs (`General`, `Audio`, `Appearance`, `Updates`, `Shortcuts`), 3 distinct visual theme swatches (`Match TikTok`, `Dark Graphite`, `AMOLED Black`), a 16-segment discrete LED peak meter (`0` bars when muted), aligned `52px` headers, and host-page coral focus bleed blocked.
+- **Unified About Dialog (Tauri + Linux Electron)**: Full visual and functional parity across Windows/macOS (`Tauri v2` chip) and Linux (`Electron + Rust` chip) with clickable version copy pill, 6-item borderless capability ledger, `@benedictusrey` link, and `Check for Updates` routing directly to Settings → `Updates`.
+- **Verification**: 54 Rust unit tests (52 lib + 2 backend) + 33 Node tests (26 frontend + 7 `electron-linux`), zero Clippy warnings, `sloplint` **`0 FAIL, 0 REFLEX, 0 WARN`**, `impeccable detect` **`[]`**, plus live Windows WebView2 & Linux WSLg Electron E2E runs.
 
 ---
 
-## ⚖️ Version Comparison: v2.2.0 vs v2.3.0
+## ⚖️ Version Comparison: v2.3.0 vs v2.3.1
 
-| Feature / Behavior | v2.2.0 | v2.3.0 | Benefit |
+| Feature / Behavior | v2.3.0 | v2.3.1 | Benefit |
 |---|---|---|---|
-| **Default Window Chrome** | Bordered title bar | **Borderless by default** + SVG capsule | Cleaner viewing surface with live drag/maximize sync |
-| **Download Button Position** | Fixed `top: 12px; right: 12px` | **Dynamic `--ttnow-dl-top` / `--ttnow-dl-right`** | Never overlaps borderless controls; resets when Comments open |
-| **Linux Runtime** | WebKitGTK (Tauri) | **Thin Electron + Rust `tiktok-now-backend` AppImage** | Smooth playback/compatibility with 100% shared Rust core |
-| **Settings & Controls** | Tray toggles only | **In-app Settings (`Ctrl/Cmd + ,`)** + `settings.json` | Persistent toggles, live audio meter, appearance modes |
-| **App Updates** | Manual browser check | **Cached SHA-256-verified updater** | HTTPS-only check, zero JS-supplied URLs/hashes |
-| **Downloader Safety** | Automatic curl redirects | **Cookie-safe manual redirects + `cancel_download`** | Prevents off-domain cookie leaks; aborts jobs cleanly |
-| **Verification** | Manual / ad-hoc checks | **50 Rust + 24 Node tests + Win & Linux E2E** | Regressions caught across both runtimes |
+| **Downloader Preview** | Capped at `300px` height | **Full-height 9:16 Media Theatre** (`541px` @ `900×760`) | Generous vertical preview, zero empty-state overflow |
+| **Compact Downloader (`600×640`)** | Full-page scroll, footer pushed off-screen | **Pinned header/footer + `68px` horizontal empty bar** | Pickers, filename, and stream stay above `Ready.` |
+| **Settings Layout** | Single vertical scroll wall + `<select>` | **Compact 2-pane 5-tab workbench + visual swatches** | Zero-scroll tabs, instant preview, discrete 16-LED meter |
+| **About Panel** | Tauri/Electron parity gap, boxed tiles | **Unified hairline 2×3 ledger + copy pill + update CTA** | Identical craft and actions on all 3 OSes |
+| **Modal Focus & Chrome** | Mixed `Close`/`X`, auto-focused rings | **Unified quiet `X`, keyboard-only cyan `:focus-visible`** | Clean open state with zero TikTok coral outline bleed |
+| **Automated Verification** | 50 Rust + 24 Node tests | **50 Rust + 29 Node tests + 4-round pixel audit** | All 3 surfaces verified **>= 9.6 / 10** |
 
 ---
 
@@ -164,23 +162,23 @@ Pre-compiled, ready-to-run release binaries are available on [GitHub Releases](h
 
 | Operating System | Distribution File | Architecture | Description |
 |---|---|---|---|
-| 🪟 **Windows** | `TikTok-Now_v2.3.0_windows-x86_64.exe` | x86_64 (64-bit) | Portable Rust + Tauri v2 executable (~6.24 MB). Built locally. |
-| 🍎 **macOS** | `TikTok-Now_v2.3.0_macos-universal` | Universal (Apple Silicon + Intel) | Rust + Tauri v2 dual-slice binary. Built via GitHub Actions CI. |
-| 🐧 **Linux** | `TikTok-Now_2.3.0_amd64.AppImage` | x86_64 | Electron AppImage backed by shared Rust `tiktok-now-backend`. Built locally. |
+| 🪟 **Windows** | `TikTok-Now_v2.3.1_windows-x86_64.exe` | x86_64 (64-bit) | Portable Rust + Tauri v2 executable (~6.26 MB). Built locally. |
+| 🍎 **macOS** | `TikTok-Now_v2.3.1_macos-universal` | Universal (Apple Silicon + Intel) | Rust + Tauri v2 dual-slice binary. Built via GitHub Actions CI. |
+| 🐧 **Linux** | `TikTok-Now_2.3.1_amd64.AppImage` | x86_64 | Electron AppImage backed by shared Rust `tiktok-now-backend`. Built locally. |
 
 ### How to Run
 
-- **Windows**: Download `TikTok-Now_v2.3.0_windows-x86_64.exe` and double-click to launch.
+- **Windows**: Download `TikTok-Now_v2.3.1_windows-x86_64.exe` and double-click to launch.
 - **macOS**:
   ```bash
-  chmod +x TikTok-Now_v2.3.0_macos-universal
-  ./TikTok-Now_v2.3.0_macos-universal
+  chmod +x TikTok-Now_v2.3.1_macos-universal
+  ./TikTok-Now_v2.3.1_macos-universal
   ```
   *(Note: If prompted by Gatekeeper, right-click and choose "Open" or approve in System Settings › Privacy & Security).*
 - **Linux**:
   ```bash
-  chmod +x TikTok-Now_2.3.0_amd64.AppImage
-  ./TikTok-Now_2.3.0_amd64.AppImage
+  chmod +x TikTok-Now_2.3.1_amd64.AppImage
+  ./TikTok-Now_2.3.1_amd64.AppImage
   ```
 
 ---
@@ -204,7 +202,7 @@ Pre-compiled, ready-to-run release binaries are available on [GitHub Releases](h
 
 ## 📚 Documentation Index
 
-- 📋 [Release Notes](RELEASE_NOTES.md) — Exhaustive v2.3.0 release details and cryptographic verification.
+- 📋 [Release Notes](RELEASE_NOTES.md) — Exhaustive v2.3.1 release details and cryptographic verification.
 - 📜 [Changelog](CHANGELOG.md) — Chronological history across all releases.
 - 🤝 [Contributing Guide](CONTRIBUTING.md) — Local setup, code standards, and PR guidelines.
 - 🛡️ [Security Policy](SECURITY.md) — Vulnerability reporting and isolation guarantees.

@@ -1,6 +1,6 @@
 {
   "name": "tiktok-now-electron-linux",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "TikTok-Now Electron-for-Linux desktop client powered by the shared Rust backend",
   "private": true,
   "main": "main.js",

@@ -20,7 +20,7 @@ const { pathToFileURL } = require("node:url");
 const backend = require("./backend");
 const pkg = require("./package.json");
 
-const APP_VERSION = pkg.version || "2.3.0";
+const APP_VERSION = pkg.version || "2.3.1";
 const { frontendDir: FRONTEND_DIR, iconsDir: ICONS_DIR } = backend.resolveAssetDirs(
   __dirname,
   process.resourcesPath
@@ -33,8 +33,8 @@ const DEFAULT_WIDTH = 1326;
 const DEFAULT_HEIGHT = 1032;
 const MIN_WIDTH = 800;
 const MIN_HEIGHT = 600;
-const DOWNLOADER_WIDTH = 780;
-const DOWNLOADER_HEIGHT = 860;
+const DOWNLOADER_WIDTH = 1040;
+const DOWNLOADER_HEIGHT = 720;
 const DOWNLOADER_MIN_WIDTH = 580;
 const DOWNLOADER_MIN_HEIGHT = 600;
 
@@ -62,6 +62,8 @@ const DOWNLOADER_COMMANDS = new Set([
   "open_downloads_folder",
   "open_external_url",
   "adjust_zoom",
+  "window_control",
+  "get_settings",
 ]);
 
 const pendingProbes = new Map();
@@ -708,6 +710,68 @@ async function createMainWindow(startMinimized = false) {
   return tiktokWin;
 }
 
+const PREFETCH_TTL_MS = 45000;
+const MAX_PREFETCH_ENTRIES = 12;
+const prefetchCache = new Map();
+
+function prefetchCacheKey(url, payloadJson) {
+  const cleanUrl = String(url || "").trim();
+  const m = cleanUrl.match(/\/(?:video|photo|v)\/(\d{10,22})/i);
+  if (m) return `vid:${m[1]}`;
+  if (cleanUrl) return `url:${cleanUrl}`;
+  if (payloadJson) {
+    try {
+      const p = JSON.parse(payloadJson);
+      const id = String(p?.id || p?.aweme_id || p?.videoId || "");
+      if (id) return `vid:${id}`;
+    } catch {}
+  }
+  return null;
+}
+
+function prunePrefetchCache() {
+  const now = Date.now();
+  for (const [k, entry] of prefetchCache.entries()) {
+    if (entry.post && now - entry.cachedAt >= PREFETCH_TTL_MS) {
+      prefetchCache.delete(k);
+    }
+  }
+  while (prefetchCache.size > MAX_PREFETCH_ENTRIES) {
+    const oldestKey = prefetchCache.keys().next().value;
+    if (!oldestKey) break;
+    prefetchCache.delete(oldestKey);
+  }
+}
+
+function getReadyPrefetch(key) {
+  if (!key) return null;
+  prunePrefetchCache();
+  const entry = prefetchCache.get(key);
+  return entry && entry.post ? entry.post : null;
+}
+
+function startPrefetchInspect(url, seedPayloadJson) {
+  const key = prefetchCacheKey(url, seedPayloadJson);
+  if (!key) return null;
+  prunePrefetchCache();
+  const existing = prefetchCache.get(key);
+  if (existing) {
+    return existing.promise || Promise.resolve(existing.post);
+  }
+  const promise = inspectTikTokPostCmdRaw({ url, seedPayloadJson })
+    .then((post) => {
+      prefetchCache.set(key, { post, cachedAt: Date.now() });
+      prunePrefetchCache();
+      return post;
+    })
+    .catch((err) => {
+      prefetchCache.delete(key);
+      throw err;
+    });
+  prefetchCache.set(key, { promise, cachedAt: Date.now() });
+  return promise;
+}
+
 async function openDownloaderWindow(args = {}) {
   const cleanUrl = typeof args.url === "string" ? args.url.trim() : "";
   const cleanPayload = typeof args.payloadJson === "string" ? args.payloadJson.trim() : "";
@@ -715,12 +779,17 @@ async function openDownloaderWindow(args = {}) {
   const cleanItemHint = typeof args.itemHint === "string" ? args.itemHint.trim() : "";
 
   if (cleanUrl || cleanPayload || itemIndex !== null || cleanItemHint) {
+    const readyPost = getReadyPrefetch(prefetchCacheKey(cleanUrl, cleanPayload || null));
     pendingDownloaderContext = {
       url: cleanUrl,
       payloadJson: cleanPayload || null,
       itemIndex,
       itemHint: cleanItemHint || null,
+      prefetchedPost: readyPost || null,
     };
+    if (!readyPost && (cleanUrl || cleanPayload)) {
+      startPrefetchInspect(cleanUrl, cleanPayload || null)?.catch(() => {});
+    }
   }
 
   const wayland = isWaylandSession();
@@ -753,6 +822,7 @@ async function openDownloaderWindow(args = {}) {
   const dlH = Math.round(frame.targetHeight);
   const dlOptions = {
     title: "TikTok-Now Downloader",
+    frame: !cachedSettings.borderlessTitlebar,
     width: dlW,
     height: dlH,
     minWidth: Math.min(DOWNLOADER_MIN_WIDTH, dlW),
@@ -802,10 +872,25 @@ async function openDownloaderWindow(args = {}) {
   revealTimer = setTimeout(revealDownloader, 2500);
   if (typeof revealTimer.unref === "function") revealTimer.unref();
 
+  const syncDlWindowChrome = () => {
+    if (!downloaderWin || downloaderWin.isDestroyed()) return;
+    const borderless = Boolean(cachedSettings.borderlessTitlebar);
+    const max = downloaderWin.isMaximized();
+    downloaderWin.webContents
+      .executeJavaScript(
+        `if (window.__ttnowSetBorderless) window.__ttnowSetBorderless(${borderless}); if (window.__ttnowSetMaximized) window.__ttnowSetMaximized(${max});`,
+        false
+      )
+      .catch(() => {});
+  };
+  downloaderWin.on("maximize", syncDlWindowChrome);
+  downloaderWin.on("unmaximize", syncDlWindowChrome);
+
   downloaderWin.webContents.on("did-finish-load", () => {
     if (downloaderWin && !downloaderWin.isDestroyed()) {
       downloaderZoomFactor = mainZoomFactor;
       downloaderWin.webContents.setZoomFactor(mainZoomFactor);
+      syncDlWindowChrome();
     }
   });
   downloaderWin.webContents.setWindowOpenHandler(({ url }) => {
@@ -853,9 +938,12 @@ function probePostViaMainWindow(cleanInput, videoId, hasFfmpeg) {
         return;
       }
       try {
+        const userMatch = String(cleanInput || "").match(/tiktok\.com\/@([^/?#]+)/i);
+        const usernameHint = userMatch ? userMatch[1] : null;
         const fromJson = await backend.rpc("extract_post_from_json", {
           text: rawPayload,
           videoId: videoId || null,
+          usernameHint,
           hasFfmpeg,
         });
         if (fromJson) {
@@ -865,6 +953,7 @@ function probePostViaMainWindow(cleanInput, videoId, hasFfmpeg) {
         const fromHtml = await backend.rpc("extract_post_from_html", {
           html: rawPayload,
           videoId: videoId || null,
+          usernameHint,
           hasFfmpeg,
         });
         resolve(fromHtml || null);
@@ -884,7 +973,7 @@ function probePostViaMainWindow(cleanInput, videoId, hasFfmpeg) {
   });
 }
 
-async function inspectTikTokPostCmd({ url, seedPayloadJson }) {
+async function inspectTikTokPostCmdRaw({ url, seedPayloadJson }) {
   const cleanInput = String(url || "").trim();
   const cookieHeader = await getTikTokCookieHeader();
   try {
@@ -900,6 +989,18 @@ async function inspectTikTokPostCmd({ url, seedPayloadJson }) {
     if (probed) return probed;
     throw err;
   }
+}
+
+async function inspectTikTokPostCmd({ url, seedPayloadJson }) {
+  const key = prefetchCacheKey(url, seedPayloadJson);
+  if (key) {
+    const ready = getReadyPrefetch(key);
+    if (ready) return ready;
+    const inflight = prefetchCache.get(key);
+    if (inflight?.promise) return inflight.promise;
+    return startPrefetchInspect(url, seedPayloadJson);
+  }
+  return inspectTikTokPostCmdRaw({ url, seedPayloadJson });
 }
 
 async function handleIpcCommand(event, command, args = {}) {
@@ -930,6 +1031,10 @@ async function handleIpcCommand(event, command, args = {}) {
     case "take_pending_downloader_context": {
       const ctx = pendingDownloaderContext;
       pendingDownloaderContext = null;
+      if (ctx && !ctx.prefetchedPost) {
+        const ready = getReadyPrefetch(prefetchCacheKey(ctx.url, ctx.payloadJson));
+        if (ready) ctx.prefetchedPost = ready;
+      }
       return ctx;
     }
     case "submit_downloader_probe": {
@@ -1005,6 +1110,14 @@ async function handleIpcCommand(event, command, args = {}) {
         evalInMain(
           `window.__TT_SETTINGS__=${JSON.stringify(next)};if(window.__ttnowApplySettings)window.__ttnowApplySettings(window.__TT_SETTINGS__);`
         );
+      }
+      if (prev.borderlessTitlebar !== next.borderlessTitlebar && downloaderWin && !downloaderWin.isDestroyed()) {
+        downloaderWin.webContents
+          .executeJavaScript(
+            `if (window.__ttnowSetBorderless) window.__ttnowSetBorderless(${Boolean(next.borderlessTitlebar)});`,
+            false
+          )
+          .catch(() => {});
       }
       return { settings: next, requiresRestart };
     }

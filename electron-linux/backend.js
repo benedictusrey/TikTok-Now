@@ -465,38 +465,111 @@ function estimateChromeOverhead(outerBounds, contentBounds, requestedPos) {
   return { overheadW, overheadH };
 }
 
-function buildAboutJs(version, logoB64, options = {}) {
-  const safeVer = String(version || "2.3.0").replace(/[^\w.-]/g, "");
+function buildAboutJs(version, logoB64) {
+  const safeVer = String(version || "2.3.1").replace(/[^\w.-]/g, "");
   const safeB64 = String(logoB64 || "").replace(/[^A-Za-z0-9+/=]/g, "");
-  const disableBackdropBlur =
-    typeof options.disableBackdropBlur === "boolean"
-      ? options.disableBackdropBlur
-      : isWslEnvironment();
-  const overlayBgCss = disableBackdropBlur
-    ? "background:rgba(8,9,15,0.92);"
-    : "background:rgba(8,9,15,0.80);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);";
+  const iconHtml = safeB64
+    ? `<img width="36" height="36" style="border-radius:8px;display:block" src="data:image/png;base64,${safeB64}" alt="TikTok-Now">`
+    : `<svg width="36" height="36" viewBox="0 0 512 512" aria-hidden="true"><rect x="25" y="25" width="462" height="462" rx="88" fill="#0f1119" stroke="#00d4e0" stroke-width="22"/><path d="M270 115 h50 v230 h-50 z M320 105 h85 v90 h-85 z M145 270 a65 65 0 1 0 130 0 a65 65 0 1 0 -130 0 Z M105 245 h18 v100 h-18 z M137 185 h18 v160 h-18 z M355 225 h18 v120 h-18 z M387 275 h18 v70 h-18 z" fill="#f5f7fb"/></svg>`;
   return `(function(){
   var ID='__tiktoknow_about',STYLE_ID='__tiktoknow_about_style';
   var old=document.getElementById(ID);
   if(old){if(typeof old.__ttnowClose==='function')old.__ttnowClose();else old.remove();return;}
   var prevFocus=document.activeElement;
+  var reduceMotion=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   var prevStyle=document.getElementById(STYLE_ID);if(prevStyle)prevStyle.remove();
-  var styleEl=document.createElement('style');styleEl.id=STYLE_ID;
-  styleEl.textContent='#'+ID+'{position:fixed;inset:0;${overlayBgCss}display:flex;align-items:center;justify-content:center;padding:20px;z-index:2147483646;font-family:"Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;}#'+ID+' *{box-sizing:border-box;}#'+ID+'_card{width:460px;max-width:100%;background:#12141e;border:1px solid #2a2f42;border-radius:14px;box-shadow:0 24px 64px rgba(0,0,0,0.68);color:#f4f5f8;padding:20px;display:flex;flex-direction:column;gap:14px;}#'+ID+' .ttnow-ab-btn{height:32px;padding:0 14px;background:#00d4e0;color:#071014;font:600 12.5px/1 inherit;border:1px solid #00d4e0;border-radius:8px;cursor:pointer;}#'+ID+' .ttnow-ab-btn:focus-visible{outline:2px solid #00f2fe;outline-offset:2px;}';
-  (document.head||document.documentElement).appendChild(styleEl);
-  function close(){document.removeEventListener('keydown',esc,true);var o=document.getElementById(ID);if(o)o.remove();var s=document.getElementById(STYLE_ID);if(s)s.remove();if(prevFocus&&prevFocus.focus){try{prevFocus.focus({preventScroll:true});}catch(_){}}}
-  function esc(e){if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();close();}}
-  document.addEventListener('keydown',esc,true);
-  var o=document.createElement('div');o.id=ID;o.setAttribute('role','dialog');o.setAttribute('aria-modal','true');o.__ttnowClose=close;o.onclick=function(e){if(e.target===o)close();};
-  var c=document.createElement('div');c.id=ID+'_card';
-  var h=document.createElement('div');h.style.cssText='display:flex;align-items:center;gap:12px;';
-  var img=document.createElement('img');img.style.cssText='width:42px;height:42px;border-radius:10px;';if('${safeB64}')img.src='data:image/png;base64,${safeB64}';img.alt='TikTok-Now';
-  var t=document.createElement('div');t.innerHTML='<strong style="font-size:17px">TikTok-Now v${safeVer}</strong><div style="font-size:12px;color:#9ea6bd">Rust Backend + Electron (Linux)</div>';
-  h.appendChild(img);h.appendChild(t);c.appendChild(h);
-  var p=document.createElement('p');p.style.cssText='margin:0;font-size:12.5px;color:#c9cfde;line-height:1.5;';p.textContent='Powered by the shared TikTok-Now Rust engine for media inspection, downloads, settings, zoom, and verified updates.';c.appendChild(p);
-  var f=document.createElement('div');f.style.cssText='display:flex;justify-content:flex-end;gap:8px;';
-  var b=document.createElement('button');b.type='button';b.className='ttnow-ab-btn';b.textContent='Close';b.onclick=close;f.appendChild(b);c.appendChild(f);
-  o.appendChild(c);document.body.appendChild(o);b.focus({preventScroll:true});
+  var st=document.createElement('style');st.id=STYLE_ID;
+  st.textContent=
+    '#__tiktoknow_about{--ab-canvas:#08090e;--ab-surface:#0f1119;--ab-well:#151824;--ab-line:rgba(245,247,251,0.08);--ab-line-strong:rgba(245,247,251,0.16);--ab-ink:#f5f7fb;--ab-muted:#a6afc7;--ab-dim:#8d96b2;--ab-accent:#00d4e0;--ab-accent-soft:rgba(0,212,224,0.12);--ab-accent-ink:#061114;--ab-ok:#34d399;--ab-ease:cubic-bezier(0.23,1,0.32,1);position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:20px;z-index:2147483646;background:rgba(6,7,12,0.86);font-family:"Segoe UI Variable Text","Segoe UI","SF Pro Text",-apple-system,BlinkMacSystemFont,Roboto,sans-serif;opacity:1;transition:opacity 160ms var(--ab-ease);}'+
+    '#__tiktoknow_about *{box-sizing:border-box;}'+
+    '#__tiktoknow_about .tt-about-card{width:min(480px,100%);max-height:90dvh;overflow-y:auto;background:var(--ab-surface);color:var(--ab-ink);border:1px solid var(--ab-line-strong);border-radius:14px;padding:24px;position:relative;outline:none;transform:scale(1) translateY(0);transition:transform 200ms var(--ab-ease);}'+
+    '#__tiktoknow_about .tt-about-close{position:absolute;top:16px;right:16px;width:32px;height:32px;border-radius:8px;border:1px solid var(--ab-line) !important;background:transparent;color:var(--ab-muted);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;outline:none;transition:background-color 120ms var(--ab-ease),color 120ms var(--ab-ease),transform 100ms var(--ab-ease);}'+
+    '#__tiktoknow_about .tt-about-head{display:flex;align-items:center;gap:16px;margin-bottom:16px;padding-right:36px;}'+
+    '#__tiktoknow_about .tt-about-mark{width:52px;height:52px;border-radius:12px;border:1px solid var(--ab-line-strong);background:var(--ab-canvas);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;}'+
+    '#__tiktoknow_about .tt-about-title{margin:0;font-size:20px;font-weight:700;line-height:1.2;letter-spacing:-0.02em;color:var(--ab-ink);}'+
+    '#__tiktoknow_about .tt-about-chips{margin-top:8px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;}'+
+    '#__tiktoknow_about .tt-about-runtime{display:inline-flex;align-items:center;padding:4px 8px;border-radius:6px;background:var(--ab-accent-soft);color:var(--ab-accent);font-size:12px;font-weight:600;line-height:1;}'+
+    '#__tiktoknow_about .tt-about-ver{display:inline-flex;align-items:center;padding:4px 8px;border-radius:6px;border:1px solid var(--ab-line-strong);background:var(--ab-well);color:var(--ab-ink);font-size:12px;font-weight:500;line-height:1;font-variant-numeric:tabular-nums;cursor:pointer;transition:border-color 120ms var(--ab-ease),color 120ms var(--ab-ease),transform 100ms var(--ab-ease);}'+
+    '#__tiktoknow_about .tt-about-ver.is-copied{border-color:var(--ab-ok);color:var(--ab-ok);}'+
+    '#__tiktoknow_about .tt-about-desc{margin:0 0 16px;font-size:13px;line-height:1.5;color:var(--ab-muted);}'+
+    '#__tiktoknow_about .tt-about-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;border-top:1px solid var(--ab-line);margin-bottom:20px;}'+
+    '#__tiktoknow_about .tt-about-feat{display:flex;align-items:center;gap:8px;padding:12px 0;border-bottom:1px solid var(--ab-line);font-size:12.5px;line-height:1.3;color:var(--ab-ink);}'+
+    '#__tiktoknow_about .tt-about-feat svg{width:14px;height:14px;color:var(--ab-accent);flex-shrink:0;}'+
+    '#__tiktoknow_about .tt-about-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;font-size:12px;color:var(--ab-dim);}'+
+    '#__tiktoknow_about .tt-about-actions{display:flex;align-items:center;gap:8px;}'+
+    '#__tiktoknow_about .tt-about-link{color:var(--ab-accent);text-decoration:none;font-weight:600;}'+
+    '#__tiktoknow_about .tt-about-ghost{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--ab-line-strong);background:transparent;color:var(--ab-muted);font-size:12px;font-weight:600;cursor:pointer;transition:background-color 120ms var(--ab-ease),color 120ms var(--ab-ease),transform 100ms var(--ab-ease);}'+
+    '#__tiktoknow_about .tt-about-btn{height:32px;padding:0 16px;border-radius:8px;border:1px solid var(--ab-accent);background:var(--ab-accent);color:var(--ab-accent-ink);font-size:12px;font-weight:600;cursor:pointer;transition:background-color 120ms var(--ab-ease),transform 100ms var(--ab-ease);}'+
+    '#__tiktoknow_about .tt-about-close:active,#__tiktoknow_about .tt-about-ver:active,#__tiktoknow_about .tt-about-ghost:active,#__tiktoknow_about .tt-about-btn:active{transform:scale(0.97);}'+
+    '#__tiktoknow_about .tt-about-close:focus-visible,#__tiktoknow_about .tt-about-ver:focus-visible,#__tiktoknow_about .tt-about-ghost:focus-visible,#__tiktoknow_about .tt-about-btn:focus-visible,#__tiktoknow_about .tt-about-link:focus-visible{outline:2px solid #00f2fe !important;outline-offset:2px !important;}'+
+    '@media (hover:hover) and (pointer:fine){#__tiktoknow_about .tt-about-close:hover,#__tiktoknow_about .tt-about-ghost:hover{background:var(--ab-well);color:var(--ab-ink);}#__tiktoknow_about .tt-about-btn:hover{background:#00e2ee;}#__tiktoknow_about .tt-about-ver:hover:not(.is-copied){border-color:rgba(245,247,251,0.3);}}'+
+    '@media (max-width:480px){#__tiktoknow_about .tt-about-grid{grid-template-columns:minmax(0,1fr);}}'+
+    '@media (prefers-reduced-motion:reduce){#__tiktoknow_about,#__tiktoknow_about .tt-about-card,#__tiktoknow_about .tt-about-close,#__tiktoknow_about .tt-about-ver,#__tiktoknow_about .tt-about-ghost,#__tiktoknow_about .tt-about-btn{transition:none !important;}}';
+  (document.head||document.documentElement).appendChild(st);
+  var overlay=document.createElement('div');overlay.id=ID;overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label','About TikTok-Now');
+  var card=document.createElement('div');card.className='tt-about-card';card.setAttribute('tabindex','-1');
+  function close(){document.removeEventListener('keydown',onKey,true);overlay.remove();var s=document.getElementById(STYLE_ID);if(s)s.remove();if(prevFocus&&typeof prevFocus.focus==='function'){try{prevFocus.focus({preventScroll:true});}catch(e){}}}
+  overlay.__ttnowClose=close;
+  function onKey(e){
+    if(e.key==='Escape'){e.preventDefault();e.stopImmediatePropagation();close();return;}
+    if(e.key==='Tab'){
+      var list=Array.from(card.querySelectorAll('button, a[href], [tabindex]:not([tabindex="-1"])')).filter(function(el){return !el.disabled;});
+      if(!list.length)return;
+      var first=list[0],last=list[list.length-1];
+      if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}
+      else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}
+    }
+  }
+  overlay.addEventListener('click',function(e){if(e.target===overlay)close();});
+  document.addEventListener('keydown',onKey,true);
+  var closeX=document.createElement('button');closeX.type='button';closeX.className='tt-about-close';closeX.setAttribute('aria-label','Close About dialog');
+  closeX.innerHTML='<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  closeX.addEventListener('click',close);card.appendChild(closeX);
+  var head=document.createElement('div');head.className='tt-about-head';
+  var mark=document.createElement('span');mark.className='tt-about-mark';mark.innerHTML='${iconHtml}';head.appendChild(mark);
+  var meta=document.createElement('div');
+  var h2=document.createElement('h2');h2.className='tt-about-title';h2.textContent='TikTok-Now';
+  var chips=document.createElement('div');chips.className='tt-about-chips';
+  var rt=document.createElement('span');rt.className='tt-about-runtime';rt.textContent='Electron + Rust';
+  var ver=document.createElement('button');ver.type='button';ver.className='tt-about-ver';ver.textContent='v${safeVer}';ver.title='Copy version';
+  var copyTimer=null;
+  ver.addEventListener('click',function(){
+    if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText('TikTok-Now v${safeVer}').catch(function(){});
+    ver.textContent='Copied';ver.classList.add('is-copied');
+    if(window.showToast)window.showToast('Copied version v${safeVer}');
+    if(copyTimer)clearTimeout(copyTimer);
+    copyTimer=setTimeout(function(){copyTimer=null;ver.textContent='v${safeVer}';ver.classList.remove('is-copied');},1200);
+  });
+  chips.appendChild(rt);chips.appendChild(ver);meta.appendChild(h2);meta.appendChild(chips);head.appendChild(meta);card.appendChild(head);
+  var desc=document.createElement('p');desc.className='tt-about-desc';desc.textContent='Fast desktop client for TikTok built on a shared Rust engine.';card.appendChild(desc);
+  var grid=document.createElement('div');grid.className='tt-about-grid';
+  [
+    ['Borderless default window','<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/>'],
+    ['Smart active audio','<path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>'],
+    ['Stage Media Downloader','<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/>'],
+    ['Native zoom & shortcuts','<circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/>'],
+    ['SHA-256 verified updates','<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/>'],
+    ['Zero telemetry','<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><path d="m2 2 20 20"/>']
+  ].forEach(function(pair){
+    var cell=document.createElement('div');cell.className='tt-about-feat';
+    cell.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+pair[1]+'</svg>';
+    var lbl=document.createElement('span');lbl.textContent=pair[0];cell.appendChild(lbl);grid.appendChild(cell);
+  });
+  card.appendChild(grid);
+  var foot=document.createElement('div');foot.className='tt-about-foot';
+  var credit=document.createElement('span');
+  var link=document.createElement('a');link.className='tt-about-link';link.href='https://github.com/benedictusrey/TikTok-Now';link.textContent='@benedictusrey';
+  link.addEventListener('click',function(e){e.preventDefault();e.stopImmediatePropagation();if(typeof window.__tiktoknow_open==='function')window.__tiktoknow_open(link.href);});
+  credit.appendChild(document.createTextNode('Created by '));credit.appendChild(link);
+  var actions=document.createElement('div');actions.className='tt-about-actions';
+  var upd=document.createElement('button');upd.type='button';upd.className='tt-about-ghost';upd.textContent='Check for Updates';
+  upd.addEventListener('click',function(){close();if(typeof window.__ttnowOpenSettings==='function')window.__ttnowOpenSettings({checkUpdates:true});});
+  var done=document.createElement('button');done.type='button';done.className='tt-about-btn';done.textContent='Close';done.addEventListener('click',close);
+  actions.appendChild(upd);actions.appendChild(done);foot.appendChild(credit);foot.appendChild(actions);card.appendChild(foot);
+  overlay.appendChild(card);
+  if(!reduceMotion){overlay.style.opacity='0';card.style.transform='scale(0.96) translateY(6px)';document.body.appendChild(overlay);requestAnimationFrame(function(){overlay.style.opacity='1';card.style.transform='scale(1) translateY(0)';});}
+  else{document.body.appendChild(overlay);}
+  card.focus({preventScroll:true});
 })();`;
 }
 

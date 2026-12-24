@@ -1,6 +1,6 @@
 [package]
 name = "tiktok-now"
-version = "2.3.0"
+version = "2.3.1"
 description = "TikTok-Now Desktop Client (Powered by Tauri v2 + Rust)"
 authors = ["@benedictusrey"]
 edition = "2021"

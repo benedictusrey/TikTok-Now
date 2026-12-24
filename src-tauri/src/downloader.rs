@@ -14,14 +14,14 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(feature = "tauri-app")]
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use url::Url;
 
 pub use crate::util::{
@@ -174,9 +174,46 @@ pub struct DownloaderContext {
     pub item_hint: Option<String>,
     #[serde(default)]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub prefetched_post: Option<InspectedPost>,
 }
 
 pub type PendingDownloadOpen = DownloaderContext;
+
+const PREFETCH_TTL: Duration = Duration::from_secs(45);
+const MAX_PREFETCH_ENTRIES: usize = 12;
+
+pub type PrefetchResult = Result<InspectedPost, String>;
+
+pub fn prefetch_cache_key(url: &str, payload_json: Option<&str>) -> Option<String> {
+    let trimmed = url.trim();
+    if let Some(id) = video_id_from_url(trimmed) {
+        return Some(format!("vid:{id}"));
+    }
+    if !trimmed.is_empty() {
+        return Some(format!("url:{trimmed}"));
+    }
+    payload_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| {
+            v.get("id")
+                .or_else(|| v.get("aweme_id"))
+                .or_else(|| v.get("videoId"))
+                .and_then(|id| id.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("vid:{id}"))
+        })
+}
+
+enum PrefetchEntry {
+    InFlight(watch::Receiver<Option<PrefetchResult>>),
+    Ready {
+        post: Box<InspectedPost>,
+        cached_at: Instant,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashTrack {
@@ -192,6 +229,7 @@ pub struct DashTrack {
 pub struct DownloaderProbeState {
     pub pending_open: Mutex<Option<DownloaderContext>>,
     pub pending_probes: Mutex<HashMap<String, oneshot::Sender<String>>>,
+    prefetch: Mutex<HashMap<String, PrefetchEntry>>,
 }
 
 impl DownloaderProbeState {
@@ -201,10 +239,108 @@ impl DownloaderProbeState {
     }
 
     pub fn take_pending_open(&self) -> Option<DownloaderContext> {
-        self.pending_open
+        let mut ctx = self
+            .pending_open
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
+            .take()?;
+        if ctx.prefetched_post.is_none() {
+            if let Some(key) = prefetch_cache_key(&ctx.url, ctx.payload_json.as_deref()) {
+                ctx.prefetched_post = self.get_ready_prefetch(&key);
+            }
+        }
+        Some(ctx)
+    }
+
+    fn prune_prefetch(map: &mut HashMap<String, PrefetchEntry>) {
+        map.retain(|_, entry| match entry {
+            PrefetchEntry::InFlight(_) => true,
+            PrefetchEntry::Ready { cached_at, .. } => cached_at.elapsed() < PREFETCH_TTL,
+        });
+        while map.len() > MAX_PREFETCH_ENTRIES {
+            let oldest_ready = map
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    PrefetchEntry::Ready { cached_at, .. } => Some((k.clone(), *cached_at)),
+                    PrefetchEntry::InFlight(_) => None,
+                })
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(k) = oldest_ready {
+                map.remove(&k);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn get_ready_prefetch(&self, key: &str) -> Option<InspectedPost> {
+        let mut map = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_prefetch(&mut map);
+        match map.get(key) {
+            Some(PrefetchEntry::Ready { post, cached_at })
+                if cached_at.elapsed() < PREFETCH_TTL =>
+            {
+                Some((**post).clone())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn begin_prefetch(&self, key: &str) -> Option<watch::Sender<Option<PrefetchResult>>> {
+        let mut map = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_prefetch(&mut map);
+        match map.get(key) {
+            Some(PrefetchEntry::InFlight(_)) => return None,
+            Some(PrefetchEntry::Ready { cached_at, .. })
+                if cached_at.elapsed() < PREFETCH_TTL =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let (tx, rx) = watch::channel(None);
+        map.insert(key.to_string(), PrefetchEntry::InFlight(rx));
+        Some(tx)
+    }
+
+    pub fn subscribe_prefetch(
+        &self,
+        key: &str,
+    ) -> Option<watch::Receiver<Option<PrefetchResult>>> {
+        let mut map = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_prefetch(&mut map);
+        match map.get(key) {
+            Some(PrefetchEntry::InFlight(rx)) => Some(rx.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn finish_prefetch(
+        &self,
+        key: &str,
+        tx: watch::Sender<Option<PrefetchResult>>,
+        res: PrefetchResult,
+    ) {
+        {
+            let mut map = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            match &res {
+                Ok(post) => {
+                    map.insert(
+                        key.to_string(),
+                        PrefetchEntry::Ready {
+                            post: Box::new(post.clone()),
+                            cached_at: Instant::now(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    map.remove(key);
+                }
+            }
+            Self::prune_prefetch(&mut map);
+        }
+        let _ = tx.send(Some(res));
     }
 
     pub fn register_probe(&self, request_id: String, tx: oneshot::Sender<String>) {
@@ -382,7 +518,12 @@ pub fn strip_media_range_params(raw: &str) -> String {
 
 fn sanitize_media_url(raw: &str) -> Option<String> {
     let cleaned = strip_media_range_params(raw);
-    if cleaned.is_empty() || !is_tiktok_media_url(&cleaned) {
+    let lower = cleaned.to_ascii_lowercase();
+    if cleaned.is_empty()
+        || !is_tiktok_media_url(&cleaned)
+        || lower.contains("tiktok_web_login_static")
+        || lower.contains("/webapp-desktop/playback1.mp4")
+    {
         None
     } else {
         Some(cleaned)
@@ -984,6 +1125,10 @@ fn extract_tiktok_image_items(node: &Value) -> Vec<MediaItem> {
             continue;
         }
         let primary = urls.remove(0);
+        let strip_thumb = entry
+            .get("thumbnail")
+            .and_then(|t| url_list_from_addr(Some(t)).0.into_iter().next())
+            .filter(|t| !t.is_empty());
         let w = json_u64(entry, &["imageWidth", "width"]) as u32;
         let h = json_u64(entry, &["imageHeight", "height"]) as u32;
         let width = if w > 0 { w } else { w_addr };
@@ -1010,7 +1155,7 @@ fn extract_tiktok_image_items(node: &Value) -> Vec<MediaItem> {
         items.push(MediaItem {
             index: items.len(),
             kind: "image".to_string(),
-            thumbnail_url: Some(primary),
+            thumbnail_url: Some(strip_thumb.unwrap_or(primary)),
             formats: vec![fmt],
         });
     }
@@ -1266,6 +1411,7 @@ fn scan_value_for_post(
     if let Some(seed) = parse_ttnow_seed(root, video_hint, has_ffmpeg) {
         return Some(seed);
     }
+    let hint = video_hint.map(str::trim).filter(|s| !s.is_empty());
     let mut stack = vec![(root, 0usize)];
     let mut visited = 0usize;
     let mut fallback: Option<InspectedPost> = None;
@@ -1276,11 +1422,14 @@ fn scan_value_for_post(
         }
         visited += 1;
         if node_is_tiktok_item(val) {
-            if let Some(post) = build_post_from_node(val, video_hint, username_hint, has_ffmpeg) {
-                if video_hint
-                    .map(|hint| !hint.is_empty() && post.video_id == hint)
-                    .unwrap_or(false)
-                {
+            let raw_id = json_str(val, &["id", "aweme_id"]);
+            if let Some(h) = hint {
+                if raw_id != Some(h) {
+                    continue;
+                }
+            }
+            if let Some(post) = build_post_from_node(val, hint, username_hint, has_ffmpeg) {
+                if hint.is_some() {
                     return Some(post);
                 }
                 if fallback.is_none() {
@@ -3139,9 +3288,49 @@ pub fn inspect_post_core(
     }
 }
 
-/// Inspect a TikTok post using page seed, Rust HTTP cascade, and live WebView probe fallback.
+/// Inspect a TikTok post using prefetch cache (ready hit or in-flight join),
+/// page seed, Rust HTTP cascade, and live WebView probe fallback.
 #[cfg(feature = "tauri-app")]
 pub async fn inspect_tiktok_post_http(
+    app: &AppHandle,
+    probe_state: &DownloaderProbeState,
+    main_window_label: &str,
+    url: String,
+    seed_payload_json: Option<String>,
+) -> Result<InspectedPost, String> {
+    let key = prefetch_cache_key(&url, seed_payload_json.as_deref());
+    if let Some(ref k) = key {
+        if let Some(cached) = probe_state.get_ready_prefetch(k) {
+            return Ok(cached);
+        }
+        if let Some(mut rx) = probe_state.subscribe_prefetch(k) {
+            loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let tx = key.as_deref().and_then(|k| probe_state.begin_prefetch(k));
+    let res = inspect_tiktok_post_http_uncached(
+        app,
+        probe_state,
+        main_window_label,
+        url,
+        seed_payload_json,
+    )
+    .await;
+    if let (Some(k), Some(sender)) = (key, tx) {
+        probe_state.finish_prefetch(&k, sender, res.clone());
+    }
+    res
+}
+
+#[cfg(feature = "tauri-app")]
+pub async fn inspect_tiktok_post_http_uncached(
     app: &AppHandle,
     probe_state: &DownloaderProbeState,
     main_window_label: &str,
@@ -4396,6 +4585,58 @@ mod tests {
     }
 
     #[test]
+    fn scan_rejects_mismatched_video_id_instead_of_returning_fallback() {
+        let json = r#"{
+          "itemList": [
+            {
+              "id": "9999999999999999999",
+              "author": { "uniqueId": "unrelated_user" },
+              "video": { "width": 720, "height": 1280, "playAddr": "https://v16.tiktokcdn.com/wrong.mp4" }
+            }
+          ]
+        }"#;
+        assert!(extract_post_from_json_text(json, Some("7677334667078503700"), true).is_none());
+        assert!(extract_post_from_json_text(json, None, true).is_some());
+    }
+
+    #[test]
+    fn sanitize_media_url_rejects_tiktok_login_placeholder_video() {
+        assert!(sanitize_media_url(
+            "https://sf16-website-login.neutral.ttwstatic.com/obj/tiktok_web_login_static/tiktok/webapp/main/webapp-desktop/playback1.mp4"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn photo_item_keeps_full_res_format_and_uses_distinct_thumbnail() {
+        let json = r#"{
+          "id": "7677334667078503700",
+          "author": { "uniqueId": "hudsonmcdonaldd" },
+          "imagePost": {
+            "images": [
+              {
+                "imageWidth": 1080,
+                "imageHeight": 1440,
+                "imageURL": { "urlList": ["https://p16-sign-sg.tiktokcdn.com/full.webp"] },
+                "thumbnail": { "urlList": ["https://p16-sign-sg.tiktokcdn.com/thumb.webp"] }
+              }
+            ]
+          }
+        }"#;
+        let post = extract_post_from_json_text(json, Some("7677334667078503700"), false)
+            .expect("photo post");
+        assert_eq!(post.items[0].kind, "image");
+        assert_eq!(
+            post.items[0].formats[0].video_url,
+            "https://p16-sign-sg.tiktokcdn.com/full.webp"
+        );
+        assert_eq!(
+            post.items[0].thumbnail_url.as_deref(),
+            Some("https://p16-sign-sg.tiktokcdn.com/thumb.webp")
+        );
+    }
+
+    #[test]
     fn oembed_and_merge_inspected_post_combine_sparse_http_and_rich_seed() {
         let sparse_og = extract_post_from_html(
             r#"<html><head><meta property="og:video" content="https://v16-webapp-prime.tiktok.com/v/clip.mp4" /></head></html>"#,
@@ -4764,5 +5005,51 @@ mod tests {
         assert!(check_cancelled(Some(&flag)).is_err());
         reg.finish_job("job-1");
         assert!(!reg.cancel_job("job-1"));
+    }
+
+    #[test]
+    fn prefetch_cache_keys_dedup_error_skip_and_ttl() {
+        assert_eq!(
+            prefetch_cache_key("https://www.tiktok.com/@a/video/7401234567890123456", None),
+            Some("vid:7401234567890123456".to_string())
+        );
+        assert_eq!(
+            prefetch_cache_key("https://www.tiktok.com/@i/video/7401234567890123456?is_from_webapp=1", None),
+            Some("vid:7401234567890123456".to_string())
+        );
+        assert_eq!(prefetch_cache_key("   ", None), None);
+
+        let state = DownloaderProbeState::default();
+        let key = "vid:7401234567890123456";
+        assert!(state.get_ready_prefetch(key).is_none());
+
+        let tx1 = state.begin_prefetch(key);
+        assert!(tx1.is_some());
+        // Duplicate begin while in-flight returns None so callers await the existing task.
+        assert!(state.begin_prefetch(key).is_none());
+        assert!(state.subscribe_prefetch(key).is_some());
+
+        // Errors are never cached so retries always re-fetch.
+        state.finish_prefetch(key, tx1.unwrap(), Err("boom".to_string()));
+        assert!(state.get_ready_prefetch(key).is_none());
+
+        let tx2 = state.begin_prefetch(key).unwrap();
+        let sample = InspectedPost {
+            video_id: "7401234567890123456".to_string(),
+            username: "creator".to_string(),
+            display_name: "Creator".to_string(),
+            post_url: "https://www.tiktok.com/@creator/video/7401234567890123456".to_string(),
+            created_at: String::new(),
+            caption: "hi".to_string(),
+            music_title: None,
+            music_author: None,
+            music_url: None,
+            ffmpeg_available: true,
+            items: Vec::new(),
+        };
+        state.finish_prefetch(key, tx2, Ok(sample.clone()));
+        assert_eq!(state.get_ready_prefetch(key).unwrap().video_id, sample.video_id);
+        // Fresh ready hit skips spawning duplicate work.
+        assert!(state.begin_prefetch(key).is_none());
     }
 }

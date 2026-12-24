@@ -75,15 +75,48 @@ test("electron-linux wiring enforces __ttnowBridge, cancel_download, and zero-ar
   const preloadTt = fs.readFileSync(path.join(__dirname, "preload-tiktok.js"), "utf8");
   const preloadDl = fs.readFileSync(path.join(__dirname, "preload-downloader.js"), "utf8");
   assert.ok(mainSrc.includes("frame: !cachedSettings.borderlessTitlebar"));
+  assert.ok((mainSrc.match(/frame: !cachedSettings\.borderlessTitlebar/g) || []).length >= 2, "both main and downloader windows must honor borderlessTitlebar");
+  assert.ok(mainSrc.includes('"window_control"'));
+  assert.ok(mainSrc.includes('"get_settings"'));
   assert.ok(mainSrc.includes('case "cancel_download":'));
   assert.ok(mainSrc.includes('backend.rpc("download_update", { updatesDir }'));
   assert.ok(mainSrc.includes("ttnow:downloader-progress"));
+  assert.ok(mainSrc.includes("startPrefetchInspect"));
+  assert.ok(mainSrc.includes("prefetchedPost"));
   assert.ok(preloadTt.includes("__ttnowBridge"));
   assert.ok(preloadTt.includes("__ttnowIsElectron"));
   assert.ok(preloadTt.includes("__TT_SETTINGS__"));
   assert.ok(preloadDl.includes("__ttnowBridge"));
+  assert.ok(preloadDl.includes("__ttnowIsElectron"));
+  assert.ok(preloadDl.includes('"window_control"'));
+  assert.ok(preloadDl.includes('"get_settings"'));
   assert.ok(preloadDl.includes('"cancel_download"'));
   assert.ok(!preloadTt.includes('"cancel_download"'));
+});
+
+test("buildAboutJs provides full Obsidian Studio parity with Tauri About dialog", () => {
+  const js = backend.buildAboutJs("2.3.1", "", { disableBackdropBlur: true });
+  for (const needle of [
+    "setAttribute('role','dialog')",
+    "setAttribute('aria-modal','true')",
+    "z-index:2147483646",
+    "Electron + Rust",
+    "Copy version",
+    "Borderless default window",
+    "Smart active audio",
+    "Stage Media Downloader",
+    "Native zoom & shortcuts",
+    "SHA-256 verified updates",
+    "Zero telemetry",
+    "Check for Updates",
+    "__ttnowOpenSettings({checkUpdates:true})",
+    "window.__tiktoknow_open",
+    "e.key==='Tab'",
+    "e.key==='Escape'",
+    "prefers-reduced-motion",
+  ]) {
+    assert.ok(js.includes(needle), `About modal missing expected parity hook: ${needle}`);
+  }
 });
 
 test("RustBackendClient runs live RPC calls and recovers after unexpected exit", async () => {

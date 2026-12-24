@@ -3,6 +3,11 @@
 // Licensed under the MIT License.
 
 (() => {
+  const studioShell = document.getElementById("studio-shell");
+  const windowDragRegion = document.getElementById("window-drag-region");
+  const winMinBtn = document.getElementById("win-min-btn");
+  const winMaxBtn = document.getElementById("win-max-btn");
+  const winCloseBtn = document.getElementById("win-close-btn");
   const urlInput = document.getElementById("url-input");
   const clearUrlBtn = document.getElementById("clear-url-btn");
   const urlHint = document.getElementById("url-hint");
@@ -19,6 +24,7 @@
   const prevSlideBtn = document.getElementById("prev-slide-btn");
   const nextSlideBtn = document.getElementById("next-slide-btn");
   const formatSelect = document.getElementById("format-select");
+  const formatPresets = document.getElementById("format-presets");
   const captionInput = document.getElementById("caption-input");
   const captionCount = document.getElementById("caption-count");
   const copyCaptionBtn = document.getElementById("copy-caption-btn");
@@ -70,9 +76,12 @@
   let opGen = 0;
   let activeJobId = "";
   let copyStemTimer = null;
+  let copyCaptionTimer = null;
+  let shortcutsCloseTimer = null;
   let prevShortcutsFocus = null;
   let lastProgressDone = 0;
   let lastProgressTotal = 0;
+  let previewLoadSeq = 0;
 
   const RESERVED_WIN_STEMS = new Set([
     "CON", "PRN", "AUX", "NUL",
@@ -168,7 +177,7 @@
       } else if (isTikTokPostLink(val)) {
         urlHint.textContent = "TikTok post link detected";
       } else {
-        urlHint.textContent = "Enter a tiktok.com/@user/video/... or /photo/... URL";
+        urlHint.textContent = "Enter a tiktok.com/@user/video/… or /photo/… URL";
       }
     }
   }
@@ -232,7 +241,9 @@
     }
     if (outputNamePreview) {
       outputNamePreview.textContent = formatOutputPattern(currentPost, item, currentSlideIndex());
+      outputNamePreview.removeAttribute("data-empty");
     }
+    if (audioSpecPreview) audioSpecPreview.removeAttribute("data-empty");
   }
 
   function setBusy(nextBusy, labelMode = "") {
@@ -245,17 +256,36 @@
     if (clearUrlBtn) clearUrlBtn.disabled = nextBusy;
     if (captionInput) captionInput.disabled = nextBusy;
     urlInput.disabled = nextBusy;
-    inspectBtn.textContent = nextBusy && labelMode === "inspect" ? "Inspecting..." : "Inspect Link";
+    inspectBtn.textContent = nextBusy && labelMode === "inspect" ? "Inspecting..." : "Inspect";
     if (!nextBusy && lastProgressTotal > 0 && lastProgressDone < lastProgressTotal) {
       setProgress(0, 0);
     }
     updateActionButtons();
   }
 
+  function setEmptySelectOption(selectEl, text) {
+    if (!selectEl) return;
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = text;
+    selectEl.appendChild(opt);
+  }
+
   function resetPostView() {
     currentPost = null;
     slideSelect.replaceChildren();
     formatSelect.replaceChildren();
+    setEmptySelectOption(slideSelect, "No media");
+    setEmptySelectOption(formatSelect, "Inspect a link first");
+    if (formatPresets) {
+      formatPresets.replaceChildren();
+      formatPresets.hidden = true;
+    }
+    if (formatPresets) {
+      formatPresets.querySelectorAll?.("button[data-format-id]")?.forEach(btn => {
+        btn.disabled = busy;
+      });
+    }
     if (slideStrip) {
       slideStrip.replaceChildren();
       slideStrip.hidden = true;
@@ -268,14 +298,25 @@
       engineBadge.textContent = "MP4 Direct";
       engineBadge.setAttribute("data-ready", "idle");
     }
-    if (outputNamePreview) outputNamePreview.textContent = "username-YYYYMMDD-videoId.mp4";
-    if (audioSpecPreview) audioSpecPreview.textContent = "Original resolution";
+    if (outputNamePreview) {
+      outputNamePreview.textContent = "username-YYYYMMDD-videoId.mp4";
+      outputNamePreview.setAttribute("data-empty", "1");
+    }
+    if (audioSpecPreview) {
+      audioSpecPreview.textContent = "Inspect a link to view stream";
+      audioSpecPreview.setAttribute("data-empty", "1");
+    }
+    const pickersGrid = document.getElementById("pickers-grid");
+    pickersGrid?.removeAttribute?.("data-presets");
+    if (prevSlideBtn) prevSlideBtn.hidden = true;
+    if (nextSlideBtn) nextSlideBtn.hidden = true;
+    setPrimaryDownloadLabel("Download Video (.mp4)");
     if (ffmpegHint) ffmpegHint.hidden = true;
     setProgress(0, 0);
     removePreviewThumb();
     if (previewTag) previewTag.hidden = true;
     if (previewEmpty) previewEmpty.hidden = false;
-    setPreviewEmptyMessage("Preview loads automatically on inspection", "idle");
+    setPreviewEmptyMessage("Drop a link to preview", "idle");
     inspectBtn.classList.add("primary");
     updateActionButtons();
   }
@@ -284,8 +325,13 @@
     if (!queuedContext || busy) return;
     const next = queuedContext;
     queuedContext = null;
-    urlInput.value = next.url || "";
+    urlInput.value = next.url || next.prefetchedPost?.postUrl || "";
     updateUrlControls();
+    if (next.prefetchedPost && Array.isArray(next.prefetchedPost.items) && next.prefetchedPost.items.length) {
+      renderPost(next.prefetchedPost, next.url || next.prefetchedPost.postUrl || "", next);
+      setStatus(`${formatReadyStatus(next.prefetchedPost, currentSlideIndex())} (instant)`, "");
+      return;
+    }
     await inspectUrl(next.url || "", next.payloadJson || null, next);
   }
 
@@ -351,6 +397,11 @@
       if (actionsNote) {
         actionsNote.textContent = "Save Full Post exports the media alongside caption.txt and metadata.json into one folder.";
       }
+    }
+    if (formatPresets) {
+      formatPresets.querySelectorAll?.("button[data-format-id]")?.forEach(btn => {
+        btn.disabled = busy;
+      });
     }
     if (slideStrip) {
       slideStrip.querySelectorAll("button[data-slide-idx]").forEach(btn => {
@@ -422,7 +473,10 @@
   }
 
   function removePreviewThumb() {
+    previewLoadSeq += 1;
     if (previewThumb) {
+      previewThumb.onload = null;
+      previewThumb.onerror = null;
       previewThumb.remove();
       previewThumb = null;
     }
@@ -436,7 +490,7 @@
       removePreviewThumb();
       previewEmpty.hidden = false;
       previewTag.hidden = true;
-      setPreviewEmptyMessage("Preview loads automatically on inspection", "idle");
+      setPreviewEmptyMessage("Drop a link to preview", "idle");
       if (outputNamePreview) outputNamePreview.textContent = "username-YYYYMMDD-videoId.mp4";
       if (audioSpecPreview) audioSpecPreview.textContent = "Original resolution";
       return;
@@ -444,48 +498,71 @@
 
     const fmt = selectedFormatForItem(item);
     const kindTag = formatKindTag(item, fmt);
+    const isImageItem = item.kind === "image";
     previewTag.textContent = (currentPost?.items?.length || 0) > 1
       ? `${slideIndex + 1} / ${currentPost.items.length} ${kindTag}`
       : kindTag;
-    previewTag.hidden = false;
-    const isImageItem = item.kind === "image";
-    if (!isImageItem) syncPreviewZoomBar(false);
+    previewTag.setAttribute?.("data-kind", kindTag === "MP4" ? "video" : kindTag === "GIF" ? "gif" : "image");
+    // Toggle zoom bar before image load so #preview-box height never shifts post-paint.
+    syncPreviewZoomBar(isImageItem);
 
-    const thumbCandidates = [
-      item.thumbnailUrl,
-      ...(item.kind === "image" ? (item.formats || []).map(f => f.videoUrl) : [])
-    ].filter((u, idx, arr) => u && /^https?:\/\//i.test(u) && arr.indexOf(u) === idx);
+    const thumbCandidates = (isImageItem
+      ? [
+          ...(item.formats || []).map(f => f.videoUrl),
+          item.thumbnailUrl
+        ]
+      : [item.thumbnailUrl]
+    ).filter((u, idx, arr) => u && /^https?:\/\//i.test(u) && arr.indexOf(u) === idx);
     let thumbIdx = 0;
+    const loadSeq = ++previewLoadSeq;
 
     if (thumbCandidates.length) {
+      const hadVisibleThumb = Boolean(previewThumb && !previewThumb.hidden && previewThumb.naturalWidth > 0);
       if (!previewThumb) {
         previewThumb = document.createElement("img");
         previewThumb.id = "preview-thumb";
         previewThumb.alt = "Selected TikTok media preview";
+        previewThumb.decoding = "async";
+        previewThumb.fetchPriority = "high";
         previewBox.prepend(previewThumb);
       }
-      previewThumb.hidden = true;
-      previewEmpty.hidden = false;
-      setPreviewEmptyMessage("Loading preview...", "loading");
+      if (hadVisibleThumb) {
+        // Keep the current slide softly dimmed while the next decodes (no SVG flash/stutter).
+        previewThumb.classList.add("is-loading");
+        previewEmpty.hidden = true;
+        previewTag.hidden = false;
+      } else {
+        previewThumb.hidden = true;
+        previewThumb.classList.remove("is-loading");
+        previewEmpty.hidden = false;
+        previewTag.hidden = true;
+        setPreviewEmptyMessage("Loading preview...", "loading");
+      }
       previewThumb.onload = () => {
-        if (previewThumb) previewThumb.hidden = false;
+        if (loadSeq !== previewLoadSeq || !previewThumb) return;
+        previewThumb.hidden = false;
+        previewThumb.classList.remove("is-loading");
         previewEmpty.hidden = true;
         previewBox.setAttribute("data-state", "ready");
-        syncPreviewZoomBar(isImageItem);
+        previewTag.hidden = false;
+        positionPreviewTag();
       };
       previewThumb.onerror = () => {
+        if (loadSeq !== previewLoadSeq) return;
         thumbIdx += 1;
         if (thumbIdx < thumbCandidates.length && previewThumb) {
           previewThumb.src = thumbCandidates[thumbIdx];
           return;
         }
         removePreviewThumb();
+        previewTag.hidden = true;
         previewEmpty.hidden = false;
         setPreviewEmptyMessage("Preview unavailable. Formats are ready to save.", "unavailable");
       };
       previewThumb.src = thumbCandidates[0];
     } else {
       removePreviewThumb();
+      previewTag.hidden = true;
       previewEmpty.hidden = false;
       setPreviewEmptyMessage("Preview unavailable. Formats are ready to save.", "unavailable");
     }
@@ -503,10 +580,17 @@
 
   function syncSlideStrip(slideIndex) {
     if (!slideStrip) return;
+    const needsScroll = slideStrip.scrollWidth > slideStrip.clientWidth + 1;
     slideStrip.querySelectorAll("button[data-slide-idx]").forEach(btn => {
       const isSelected = Number(btn.getAttribute("data-slide-idx")) === slideIndex;
       btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
-      if (isSelected) btn.scrollIntoView?.({ block: "nearest", inline: "center" });
+      if (isSelected && needsScroll) {
+        const left = btn.offsetLeft;
+        const right = left + btn.offsetWidth;
+        if (left < slideStrip.scrollLeft || right > slideStrip.scrollLeft + slideStrip.clientWidth) {
+          btn.scrollIntoView?.({ block: "nearest", inline: "center" });
+        }
+      }
     });
   }
 
@@ -532,6 +616,8 @@
         img.className = "slide-strip__thumb";
         img.alt = "";
         img.loading = "lazy";
+        img.decoding = "async";
+        img.fetchPriority = idx <= 5 ? "auto" : "low";
         img.src = thumbSrc;
         img.onerror = () => img.remove();
         btn.appendChild(img);
@@ -619,6 +705,52 @@
     }
   }
 
+  function syncFormatPresetActive() {
+    if (!formatPresets) return;
+    const activeId = formatSelect.value;
+    formatPresets.querySelectorAll?.("button[data-format-id]")?.forEach(btn => {
+      btn.setAttribute("aria-pressed", btn.getAttribute("data-format-id") === activeId ? "true" : "false");
+    });
+  }
+
+  function renderFormatPresets(item) {
+    if (!formatPresets) return;
+    formatPresets.replaceChildren();
+    const formats = Array.isArray(item?.formats) ? item.formats : [];
+    const pickersGrid = document.getElementById("pickers-grid");
+    if (formats.length <= 1 || formats.length > 4) {
+      formatPresets.hidden = true;
+      pickersGrid?.removeAttribute?.("data-presets");
+      return;
+    }
+    const maxPills = formats.length;
+    for (let i = 0; i < maxPills; i += 1) {
+      const fmt = formats[i];
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "preset-chip";
+      chip.setAttribute("data-format-id", fmt.id);
+      chip.setAttribute("aria-pressed", fmt.id === formatSelect.value ? "true" : "false");
+      const extLabel = String(fmt.ext || "mp4").toUpperCase();
+      chip.textContent = extLabel === "GIF"
+        ? "Animated GIF"
+        : fmt.height
+          ? `${fmt.height}p ${extLabel}`
+          : String(fmt.label || extLabel).replace(/\s*\(Original\)\s*/i, "").trim() || extLabel;
+      if (fmt.label) chip.title = fmt.label;
+      chip.disabled = busy;
+      chip.addEventListener("click", () => {
+        if (busy || formatSelect.value === fmt.id) return;
+        formatSelect.value = fmt.id;
+        syncFormatPresetActive();
+        formatSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      formatPresets.appendChild(chip);
+    }
+    formatPresets.hidden = false;
+    pickersGrid?.setAttribute?.("data-presets", "1");
+  }
+
   function renderFormatsForSlide(slideIndex) {
     formatSelect.replaceChildren();
     const item = currentPost?.items?.[slideIndex] || currentPost?.items?.[0];
@@ -627,6 +759,10 @@
       opt.value = "";
       opt.textContent = "No formats detected";
       formatSelect.appendChild(opt);
+      if (formatPresets) {
+        formatPresets.replaceChildren();
+        formatPresets.hidden = true;
+      }
       setPrimaryDownloadLabel("Download Selected");
       syncSlideStrip(slideIndex);
       updatePreview(item || null, slideIndex);
@@ -639,6 +775,8 @@
       opt.textContent = fmt.label || `${fmt.ext?.toUpperCase() || "MP4"} #${idx + 1}`;
       formatSelect.appendChild(opt);
     });
+    if (item.formats[0]) formatSelect.value = item.formats[0].id;
+    renderFormatPresets(item);
     updatePrimaryButtonForSelection(item, slideIndex);
     syncSlideStrip(slideIndex);
     updatePreview(item, slideIndex);
@@ -651,15 +789,22 @@
   function renderMetaChips(post) {
     postSummary.replaceChildren();
     const total = post.items.length;
+    const isPhoto = total > 0 && post.items.every(i => i.kind === "image");
     const chips = [
-      post.username ? `@${post.username}` : "@tiktok",
-      post.videoId ? `Post ${post.videoId}` : "TikTok Post",
-      `${total} ${total === 1 ? "item" : "items"}`
+      { text: post.username ? `@${post.username}` : "@tiktok", title: post.displayName || "" },
+      { text: `${total} ${isPhoto ? (total === 1 ? "photo" : "photos") : (total === 1 ? "item" : "items")}`, title: "" }
     ];
-    chips.forEach(text => {
+    if (post.videoId) {
+      chips.push({
+        text: `#${String(post.videoId).slice(-6)}`,
+        title: `Post ID: ${post.videoId}`
+      });
+    }
+    chips.forEach(meta => {
       const chip = document.createElement("span");
       chip.className = "meta-chip";
-      chip.textContent = text;
+      chip.textContent = meta.text;
+      if (meta.title) chip.title = meta.title;
       postSummary.appendChild(chip);
     });
   }
@@ -676,8 +821,11 @@
     }
     renderMetaChips(post);
     engineBadge.textContent = post.ffmpegAvailable
-      ? "FFmpeg Audio & GIF Ready"
+      ? "FFmpeg Ready"
       : "MP4 Direct";
+    engineBadge.title = post.ffmpegAvailable
+      ? "FFmpeg ready for audio extraction (.m4a) and GIF conversion"
+      : "Direct MP4 download mode (install FFmpeg for .m4a and GIF)";
     engineBadge.setAttribute("data-ready", post.ffmpegAvailable ? "ffmpeg" : "progressive");
     captionInput.value = post.caption || "";
 
@@ -688,10 +836,12 @@
       opt.value = String(idx);
       const kindLabel = item.kind === "gif" ? "GIF" : item.kind === "video" ? "Video" : "Photo";
       opt.textContent = total > 1
-        ? `Slide ${idx + 1} / ${total} (${kindLabel})`
-        : `Slide 1 (${kindLabel})`;
+        ? `${idx + 1} / ${total} (${kindLabel})`
+        : `1 (${kindLabel})`;
       slideSelect.appendChild(opt);
     });
+    if (prevSlideBtn) prevSlideBtn.hidden = true;
+    if (nextSlideBtn) nextSlideBtn.hidden = true;
     renderSlideStrip(post.items);
     const startIdx = resolveInitialItemIndex(post, rawUrl, ctx);
     slideSelect.value = String(startIdx);
@@ -714,14 +864,18 @@
     previewEmpty.hidden = false;
     setPreviewEmptyMessage("Inspecting post media and caption...", "loading");
     setStatus("Inspecting TikTok post formats, resolution variants, and caption...");
+    const startedAt = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
     try {
       const post = await invoke("inspect_tiktok_post", {
         url: targetUrl,
         seedPayloadJson: seedPayloadJson || null
       });
       if (myGen !== opGen) return;
+      const elapsedMs = Math.max(1, Math.round(
+        (typeof performance !== "undefined" && performance.now ? performance.now() : Date.now()) - startedAt
+      ));
       renderPost(post, targetUrl, ctx);
-      setStatus(formatReadyStatus(post, currentSlideIndex()), "ok");
+      setStatus(`${formatReadyStatus(post, currentSlideIndex())} (${elapsedMs} ms)`, "");
     } catch (error) {
       if (myGen !== opGen) return;
       resetPostView();
@@ -755,18 +909,24 @@
   async function loadPendingContext() {
     try {
       const ctx = await invoke("take_pending_downloader_context");
-      if (ctx && (ctx.url || ctx.payloadJson)) {
+      if (ctx && (ctx.prefetchedPost?.items?.length || ctx.url || ctx.payloadJson)) {
         if (busy) {
           queuedContext = {
             url: ctx.url || "",
             payloadJson: ctx.payloadJson || null,
             itemIndex: ctx.itemIndex ?? null,
-            itemHint: ctx.itemHint || null
+            itemHint: ctx.itemHint || null,
+            prefetchedPost: ctx.prefetchedPost || null
           };
           return;
         }
-        urlInput.value = ctx.url || "";
+        urlInput.value = ctx.url || ctx.prefetchedPost?.postUrl || "";
         updateUrlControls();
+        if (ctx.prefetchedPost && Array.isArray(ctx.prefetchedPost.items) && ctx.prefetchedPost.items.length) {
+          renderPost(ctx.prefetchedPost, ctx.url || ctx.prefetchedPost.postUrl || "", ctx);
+          setStatus(`${formatReadyStatus(ctx.prefetchedPost, currentSlideIndex())} (instant)`, "");
+          return;
+        }
         await inspectUrl(ctx.url || "", ctx.payloadJson || null, ctx);
         return;
       }
@@ -906,16 +1066,39 @@
 
   function openShortcutsModal() {
     if (!shortcutsModal) return;
+    if (shortcutsCloseTimer) {
+      window.clearTimeout(shortcutsCloseTimer);
+      shortcutsCloseTimer = null;
+    }
     prevShortcutsFocus = document.activeElement;
+    if (/Linux/i.test(navigator.platform || "") && !/(?:Chrome|Chromium|Edg)\//i.test(navigator.userAgent || "")) {
+      shortcutsModal.setAttribute("data-no-blur", "1");
+    }
     shortcutsModal.hidden = false;
-    shortcutsCloseBtn?.focus({ preventScroll: true });
+    shortcutsModal.setAttribute("data-open", "1");
+    shortcutsModal.querySelectorAll?.("[data-mod-only]").forEach(el => {
+      el.textContent = isMac ? "Cmd" : "Ctrl";
+    });
+    const dialogEl = shortcutsModal.querySelector?.(".shortcuts-dialog");
+    (dialogEl || shortcutsCloseBtn)?.focus?.({ preventScroll: true });
   }
 
   function closeShortcutsModal() {
     if (!shortcutsModal || shortcutsModal.hidden) return;
-    shortcutsModal.hidden = true;
-    prevShortcutsFocus?.focus?.({ preventScroll: true });
-    prevShortcutsFocus = null;
+    shortcutsModal.setAttribute("data-open", "0");
+    if (shortcutsCloseTimer) {
+      window.clearTimeout(shortcutsCloseTimer);
+      shortcutsCloseTimer = null;
+    }
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    const finish = () => {
+      shortcutsCloseTimer = null;
+      shortcutsModal.hidden = true;
+      prevShortcutsFocus?.focus?.({ preventScroll: true });
+      prevShortcutsFocus = null;
+    };
+    if (reduced) finish();
+    else shortcutsCloseTimer = window.setTimeout(finish, 140);
   }
 
   shortcutsBtn?.addEventListener("click", openShortcutsModal);
@@ -1019,6 +1202,7 @@
   if (nextSlideBtn) nextSlideBtn.addEventListener("click", () => stepSlide(1));
 
   formatSelect.addEventListener("change", () => {
+    syncFormatPresetActive();
     const item = currentSlideItem();
     if (item) {
       const idx = currentSlideIndex();
@@ -1028,6 +1212,7 @@
         previewTag.textContent = (currentPost?.items?.length || 0) > 1
           ? `${idx + 1} / ${currentPost.items.length} ${kindTag}`
           : kindTag;
+        previewTag.setAttribute?.("data-kind", kindTag === "MP4" ? "video" : kindTag === "GIF" ? "gif" : "image");
       }
       updatePrimaryButtonForSelection(item, idx);
       updateAudioAndFormatSpec(item);
@@ -1036,6 +1221,38 @@
 
   captionInput.addEventListener("input", updateActionButtons);
 
+  function extractDroppedUrl(dataTransfer) {
+    const uriList = String(dataTransfer?.getData?.("text/uri-list") || "");
+    const firstUri = uriList.split(/\r?\n/).map(s => s.trim()).find(s => s && !s.startsWith("#"));
+    return (firstUri || String(dataTransfer?.getData?.("text/plain") || "")).trim();
+  }
+
+  [document.getElementById("url-strip"), previewBox].forEach(zone => {
+    if (!zone) return;
+    zone.addEventListener("dragover", event => {
+      if (busy) return;
+      event.preventDefault();
+      zone.setAttribute("data-drag-over", "1");
+    });
+    zone.addEventListener("dragleave", () => {
+      zone.removeAttribute("data-drag-over");
+    });
+    zone.addEventListener("drop", event => {
+      event.preventDefault();
+      zone.removeAttribute("data-drag-over");
+      if (busy) return;
+      const dropped = extractDroppedUrl(event.dataTransfer);
+      if (!dropped) return;
+      if (isTikTokPostLink(dropped)) {
+        urlInput.value = dropped;
+        updateUrlControls();
+        inspectUrl(dropped);
+      } else {
+        setStatus("Dropped text is not a recognized TikTok post link.", "warn");
+      }
+    });
+  });
+
   if (copyStemBtn) {
     copyStemBtn.addEventListener("click", async () => {
       const stem = outputNamePreview?.textContent?.trim();
@@ -1043,11 +1260,13 @@
       try {
         await navigator.clipboard?.writeText?.(stem);
         copyStemBtn.textContent = "Copied";
+        copyStemBtn.classList.add("is-copied");
         setStatus("Copied output file name to clipboard.", "ok");
         if (copyStemTimer) window.clearTimeout(copyStemTimer);
         copyStemTimer = window.setTimeout(() => {
           copyStemTimer = null;
           copyStemBtn.textContent = "Copy";
+          copyStemBtn.classList.remove("is-copied");
         }, 1200);
       } catch {
         setStatus("Could not write to clipboard.", "warn");
@@ -1060,7 +1279,15 @@
     if (!text.trim()) return;
     try {
       await navigator.clipboard?.writeText?.(text);
+      copyCaptionBtn.textContent = "Copied";
+      copyCaptionBtn.classList.add("is-copied");
       setStatus("Copied post caption to clipboard.", "ok");
+      if (copyCaptionTimer) window.clearTimeout(copyCaptionTimer);
+      copyCaptionTimer = window.setTimeout(() => {
+        copyCaptionTimer = null;
+        copyCaptionBtn.textContent = "Copy Text";
+        copyCaptionBtn.classList.remove("is-copied");
+      }, 1200);
     } catch {
       setStatus("Could not write to clipboard.", "warn");
     }
@@ -1189,6 +1416,131 @@
   };
   openFolderBtn.addEventListener("click", openFolderHandler);
   if (statusOpenBtn) statusOpenBtn.addEventListener("click", openFolderHandler);
+
+  // Exact verbatim window control SVGs from frontend/tiktok-tools.js:2422-2433
+  const WIN_SVG_MAXIMIZE = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><rect x="2" y="2" width="8" height="8" rx="0.6"/></svg>';
+  const WIN_SVG_RESTORE = '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true"><rect x="1.5" y="4.5" width="6" height="6"/><path d="M4 4.5V1.5h6.5v6.5H7.5"/></svg>';
+
+  let isBorderless = true;
+  let maxSyncTimer = null;
+
+  function positionPreviewTag() {
+    if (!previewTag || !previewBox || previewTag.hidden) return;
+    if (!previewThumb || !previewThumb.naturalWidth || !previewThumb.naturalHeight) {
+      previewTag.style.left = "16px";
+      previewTag.style.top = "12px";
+      return;
+    }
+    const boxRect = previewBox.getBoundingClientRect?.();
+    if (!boxRect || !boxRect.width || !boxRect.height) return;
+    const style = window.getComputedStyle ? window.getComputedStyle(previewBox) : null;
+    const padL = parseFloat(style?.paddingLeft || "16") || 16;
+    const padR = parseFloat(style?.paddingRight || "16") || 16;
+    const padT = parseFloat(style?.paddingTop || "12") || 12;
+    const padB = parseFloat(style?.paddingBottom || "16") || 16;
+    const innerW = Math.max(1, boxRect.width - padL - padR);
+    const innerH = Math.max(1, boxRect.height - padT - padB);
+    const natRatio = previewThumb.naturalWidth / previewThumb.naturalHeight;
+    const renderW = natRatio > innerW / innerH ? innerW : innerH * natRatio;
+    const renderH = natRatio > innerW / innerH ? innerW / natRatio : innerH;
+    const offsetX = padL + (innerW - renderW) / 2;
+    const offsetY = padT + (innerH - renderH) / 2;
+    previewTag.style.left = `${Math.max(8, Math.round(offsetX + 10))}px`;
+    previewTag.style.top = `${Math.max(8, Math.round(offsetY + 10))}px`;
+  }
+
+  function applyWindowMaximized(maximized) {
+    const isMax = Boolean(maximized);
+    if (studioShell) studioShell.setAttribute("data-maximized", isMax ? "1" : "0");
+    if (winMaxBtn) {
+      winMaxBtn.setAttribute("data-maximized", isMax ? "1" : "0");
+      const label = isMax ? "Restore window" : "Maximize window";
+      winMaxBtn.setAttribute("aria-label", label);
+      winMaxBtn.title = label;
+      if (!winMaxBtn.querySelector?.(".win-icon-restore")) {
+        winMaxBtn.innerHTML = isMax ? WIN_SVG_RESTORE : WIN_SVG_MAXIMIZE;
+      }
+    }
+  }
+
+  function applyBorderlessChrome(enabled) {
+    isBorderless = enabled !== false;
+    if (studioShell) {
+      studioShell.setAttribute("data-borderless", isBorderless ? "1" : "0");
+      if (isBorderless && window.__ttnowIsElectron) {
+        studioShell.setAttribute("data-electron-drag", "1");
+      } else {
+        studioShell.removeAttribute("data-electron-drag");
+      }
+    }
+    if (windowDragRegion) {
+      if (isBorderless && !window.__ttnowIsElectron) {
+        windowDragRegion.setAttribute("data-tauri-drag-region", "");
+      } else {
+        windowDragRegion.removeAttribute("data-tauri-drag-region");
+      }
+    }
+  }
+
+  function syncWindowMaxState() {
+    invoke("window_control", { action: "is_maximized" })
+      .then(res => {
+        if (res && typeof res.maximized === "boolean") applyWindowMaximized(res.maximized);
+      })
+      .catch(() => {});
+  }
+
+  function toggleWindowMaximize() {
+    invoke("window_control", { action: "toggle_maximize" })
+      .then(res => {
+        if (res && typeof res.maximized === "boolean") applyWindowMaximized(res.maximized);
+      })
+      .catch(() => {});
+  }
+
+  if (winMinBtn) {
+    winMinBtn.addEventListener("click", () => {
+      invoke("window_control", { action: "minimize" }).catch(() => {});
+    });
+  }
+  if (winMaxBtn) {
+    winMaxBtn.addEventListener("click", toggleWindowMaximize);
+  }
+  if (winCloseBtn) {
+    winCloseBtn.addEventListener("click", () => {
+      invoke("window_control", { action: "close" }).catch(() => {});
+    });
+  }
+  if (windowDragRegion) {
+    windowDragRegion.addEventListener("mousedown", ev => {
+      if (!isBorderless || window.__ttnowIsElectron) return;
+      if (ev.button !== 0 || ev.detail !== 1) return;
+      if (ev.target?.closest?.("button, input, a, select")) return;
+      invoke("window_control", { action: "drag" }).catch(() => {});
+    });
+    windowDragRegion.addEventListener("dblclick", ev => {
+      if (!isBorderless) return;
+      if (ev.target?.closest?.("button, input, a, select")) return;
+      toggleWindowMaximize();
+    });
+  }
+  window.addEventListener("resize", () => {
+    positionPreviewTag();
+    if (maxSyncTimer) clearTimeout(maxSyncTimer);
+    maxSyncTimer = setTimeout(syncWindowMaxState, 120);
+  });
+
+  window.__ttnowSetBorderless = applyBorderlessChrome;
+  window.__ttnowSetMaximized = applyWindowMaximized;
+  applyBorderlessChrome(true);
+  invoke("get_settings")
+    .then(s => {
+      if (s && typeof s.borderlessTitlebar === "boolean") {
+        applyBorderlessChrome(s.borderlessTitlebar);
+      }
+    })
+    .catch(() => {});
+  syncWindowMaxState();
 
   window.__tiktoknowLoadDownloaderContext = loadPendingContext;
   updateUrlControls();

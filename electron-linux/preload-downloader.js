@@ -12,6 +12,8 @@ const ALLOWED_COMMANDS = new Set([
   "open_downloads_folder",
   "open_external_url",
   "adjust_zoom",
+  "window_control",
+  "get_settings",
 ]);
 
 async function invoke(command, args = {}) {
@@ -38,4 +40,5 @@ async function listen(eventName, callback) {
   };
 }
 
+contextBridge.exposeInMainWorld("__ttnowIsElectron", true);
 contextBridge.exposeInMainWorld("__ttnowBridge", { invoke, listen });

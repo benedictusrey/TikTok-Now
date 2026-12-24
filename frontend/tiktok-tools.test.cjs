@@ -663,3 +663,52 @@ test('carousel drag respects d.bailed and __resumeIfNeeded clears _mutedByHide a
   win.__resumeIfNeeded();
   assert.equal(v.paused, true, 'must not resume video while Settings modal is open');
 });
+
+test('Settings 2-pane workbench renders 5 tabs, keeps toggles mounted, and appearance swatches save and roll back', async () => {
+  let rejectPatch = false;
+  const patches = [];
+  const { win, doc, intervals } = createHarness({
+    invokeImpl(cmd, args) {
+      if (cmd === 'window_control') return Promise.resolve({ maximized: false });
+      if (cmd === 'get_audio_status') return Promise.resolve({ supported: true, muted: false, peak: 0.42 });
+      if (cmd === 'adjust_zoom') return Promise.resolve(1);
+      if (cmd === 'update_settings') {
+        patches.push(args && args.patch);
+        if (rejectPatch) return Promise.reject(new Error('save failed'));
+        return Promise.resolve({ settings: Object.assign({ borderlessTitlebar: true, showDownloadButton: true, appearance: 'match' }, args && args.patch), requiresRestart: false });
+      }
+      return Promise.resolve(null);
+    }
+  });
+
+  win.__ttnowOpenSettings();
+  const tabs = doc.querySelectorAll('.ttnow-settings-tab');
+  assert.equal(tabs.length, 5, 'should render 5 Settings rail tabs');
+  assert.equal(doc.querySelectorAll('.ttnow-settings-toggle').length, 5, 'all 5 toggles stay mounted across tabs');
+
+  // Switch to Appearance tab and pick AMOLED swatch.
+  tabs[2].dispatchEvent({ type: 'click' });
+  assert.equal(tabs[2].getAttribute('aria-selected'), 'true');
+  const swatches = doc.querySelectorAll('.ttnow-swatch-card');
+  assert.equal(swatches.length, 3, 'should render 3 visual surface swatches');
+  swatches[2].dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(swatches[2].getAttribute('aria-checked'), 'true');
+  assert.equal(patches[0].appearance, 'amoled');
+
+  // Failed swatch switch rolls back cleanly.
+  rejectPatch = true;
+  swatches[1].dispatchEvent({ type: 'click' });
+  await flush();
+  assert.equal(swatches[2].getAttribute('aria-checked'), 'true', 'active swatch must roll back on failure');
+  assert.equal(swatches[1].getAttribute('aria-checked'), 'false');
+
+  // Rapid close + reopen keeps audio polling sane and stops cleanly on close.
+  const closeBtn = doc.querySelector('.ttnow-settings-close');
+  closeBtn.dispatchEvent({ type: 'click' });
+  assert.equal(intervals.size, 0, 'audio polling stops immediately on close');
+  win.__ttnowOpenSettings();
+  assert.equal(intervals.size, 1, 'reopening cleanly restarts single poll timer');
+  doc.querySelector('.ttnow-settings-close').dispatchEvent({ type: 'click' });
+  assert.equal(intervals.size, 0);
+});

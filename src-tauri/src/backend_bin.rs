@@ -113,17 +113,29 @@ fn handle_op(
         "extract_post_from_json" => {
             let text = opt_str(params, "text").unwrap_or("");
             let video_id = opt_str(params, "videoId");
+            let username_hint = opt_str(params, "usernameHint");
             let has_ffmpeg =
                 opt_bool(params, "hasFfmpeg").unwrap_or_else(downloader::ffmpeg_available);
-            let post = downloader::extract_post_from_json_text(text, video_id, has_ffmpeg);
+            let post = downloader::extract_post_from_json_text_with_user(
+                text,
+                video_id,
+                username_hint,
+                has_ffmpeg,
+            );
             serde_json::to_value(post).map_err(|e| e.to_string())
         }
         "extract_post_from_html" => {
             let html = opt_str(params, "html").unwrap_or("");
             let video_id = opt_str(params, "videoId");
+            let username_hint = opt_str(params, "usernameHint");
             let has_ffmpeg =
                 opt_bool(params, "hasFfmpeg").unwrap_or_else(downloader::ffmpeg_available);
-            let post = downloader::extract_post_from_html(html, video_id, has_ffmpeg);
+            let post = downloader::extract_post_from_html_with_user(
+                html,
+                video_id,
+                username_hint,
+                has_ffmpeg,
+            );
             serde_json::to_value(post).map_err(|e| e.to_string())
         }
         "inspect_post" => {

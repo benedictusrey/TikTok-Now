@@ -15,8 +15,8 @@ pub const DEFAULT_INNER_SIZE: (f64, f64) = (1326.0, 1032.0);
 pub const MIN_INNER_SIZE: (f64, f64) = (800.0, 600.0);
 
 /// Standalone Downloader window geometry (logical px).
-pub const DOWNLOADER_WINDOW_WIDTH: f64 = 780.0;
-pub const DOWNLOADER_WINDOW_HEIGHT: f64 = 860.0;
+pub const DOWNLOADER_WINDOW_WIDTH: f64 = 1040.0;
+pub const DOWNLOADER_WINDOW_HEIGHT: f64 = 720.0;
 pub const DOWNLOADER_MIN_WIDTH: f64 = 580.0;
 pub const DOWNLOADER_MIN_HEIGHT: f64 = 600.0;
 

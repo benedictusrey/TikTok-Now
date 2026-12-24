@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Benedictus Reynaldo Hartanto (@benedictusrey). All rights reserved.
-// TikTok-Now — Desktop Engine, Settings, Smart Audio & Downloader Integration (v2.3.0)
+// TikTok-Now — Desktop Engine, Settings, Smart Audio & Downloader Integration (v2.3.1)
 // Licensed under the MIT License.
 
 (function () {
@@ -493,81 +493,171 @@
           '#ttnow-titlebar-overlay[data-theme="light"] .ttnow-titlebar-btn:active { background: rgba(0, 0, 0, 0.14); }\n' +
           '.ttnow-titlebar-btn--close:active { background: #be123c !important; color: #fff !important; }\n' +
           '.ttnow-titlebar-btn:focus-visible { outline: 2px solid #00f2fe; outline-offset: -2px; }\n' +
-          '/* Settings Modal (sits below #ttnow-titlebar-overlay so window controls stay usable) */\n' +
+          '/* Settings 2-Pane Workbench (sits below #ttnow-titlebar-overlay) */\n' +
           '.ttnow-settings-modal {\n' +
+          '  --ttnow-canvas: #08090e;\n' +
+          '  --ttnow-surface: #0f1119;\n' +
+          '  --ttnow-surface-2: #151824;\n' +
+          '  --ttnow-surface-3: #1c2030;\n' +
+          '  --ttnow-hover: #24293d;\n' +
+          '  --ttnow-line: rgba(245, 247, 251, 0.08);\n' +
+          '  --ttnow-line-strong: rgba(245, 247, 251, 0.16);\n' +
+          '  --ttnow-ink: #f5f7fb;\n' +
+          '  --ttnow-muted: #a6afc7;\n' +
+          '  --ttnow-dim: #8d96b2;\n' +
+          '  --ttnow-accent: #00d4e0;\n' +
+          '  --ttnow-accent-ink: #061114;\n' +
+          '  --ttnow-accent-soft: rgba(0, 212, 224, 0.12);\n' +
+          '  --ttnow-focus: #00f2fe;\n' +
+          '  --ttnow-ok: #34d399;\n' +
+          '  --ttnow-warn: #fbbf24;\n' +
+          '  --ttnow-err: #fb7185;\n' +
+          '  --ttnow-ease: cubic-bezier(0.23, 1, 0.32, 1);\n' +
           '  position: fixed; inset: 0; z-index: 2147483646; padding: 20px;\n' +
           '  display: flex; align-items: center; justify-content: center;\n' +
-          '  background: rgba(8, 9, 15, 0.78);\n' +
-          '  font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;\n' +
+          '  background: rgba(6, 7, 12, 0.84);\n' +
+          '  font-family: "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;\n' +
+          '  opacity: 0; transition: opacity 160ms var(--ttnow-ease);\n' +
           '}\n' +
-          '.ttnow-settings-modal[data-no-blur="1"] { background: rgba(8, 9, 15, 0.92); }\n' +
-          '.ttnow-settings-modal:not([data-no-blur="1"]) { backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }\n' +
+          '.ttnow-settings-modal[data-open="1"] { opacity: 1; }\n' +
+          '.ttnow-settings-modal * { box-sizing: border-box; }\n' +
           '.ttnow-settings-panel {\n' +
-          '  width: min(500px, 100%); max-height: min(86dvh, 720px); overflow-y: auto;\n' +
-          '  border-radius: 14px; border: 1px solid #2a2f42; background: #12141e; color: #f4f5f8;\n' +
-          '  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62); padding: 18px 20px 20px;\n' +
-          '  display: flex; flex-direction: column; gap: 14px;\n' +
+          '  width: min(680px, 100%); height: min(368px, 84dvh);\n' +
+          '  display: grid; grid-template-columns: 168px minmax(0, 1fr);\n' +
+          '  border-radius: 14px; border: 1px solid var(--ttnow-line-strong);\n' +
+          '  background: var(--ttnow-surface); color: var(--ttnow-ink);\n' +
+          '  overflow: hidden; outline: none;\n' +
+          '  transform: scale(0.96) translateY(6px); transition: transform 200ms var(--ttnow-ease);\n' +
           '}\n' +
-          '.ttnow-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n' +
-          '.ttnow-settings-title { margin: 0; font-size: 17px; font-weight: 700; color: #f4f5f8; letter-spacing: -0.015em; }\n' +
+          '.ttnow-settings-modal[data-open="1"] .ttnow-settings-panel { transform: scale(1) translateY(0); }\n' +
+          '.ttnow-settings-panel:focus, .ttnow-settings-panel:focus-visible { outline: none !important; box-shadow: none !important; }\n' +
+          'html[data-ttnow-appearance="graphite"] .ttnow-settings-panel { --ttnow-canvas: #111216; --ttnow-surface: #181a20; --ttnow-surface-2: #20232b; }\n' +
+          'html[data-ttnow-appearance="amoled"] .ttnow-settings-panel { --ttnow-canvas: #000000; --ttnow-surface: #070709; --ttnow-surface-2: #101116; }\n' +
+          '.ttnow-settings-rail {\n' +
+          '  background: var(--ttnow-canvas); border-right: 1px solid var(--ttnow-line);\n' +
+          '  padding: 0 12px 16px; display: flex; flex-direction: column; gap: 8px; min-height: 0;\n' +
+          '}\n' +
+          '.ttnow-settings-title { margin: 0; height: 52px; padding: 0 8px; display: flex; align-items: center; font-size: 16px; font-weight: 700; color: var(--ttnow-ink); letter-spacing: -0.02em; flex-shrink: 0; }\n' +
+          '.ttnow-settings-nav { display: flex; flex-direction: column; gap: 4px; flex: 1 1 auto; }\n' +
+          '.ttnow-settings-tab {\n' +
+          '  height: 36px; width: 100%; padding: 0 12px; border: 0; border-radius: 8px;\n' +
+          '  background: transparent; color: var(--ttnow-muted);\n' +
+          '  font: 500 13px/1 inherit; cursor: pointer;\n' +
+          '  display: flex; align-items: center; gap: 8px; text-align: left;\n' +
+          '  transition: background-color 120ms var(--ttnow-ease), color 120ms var(--ttnow-ease);\n' +
+          '}\n' +
+          '.ttnow-settings-tab svg { width: 15px; height: 15px; flex-shrink: 0; }\n' +
+          '.ttnow-settings-tab[aria-selected="true"] { background: var(--ttnow-accent-soft); color: var(--ttnow-accent); font-weight: 600; }\n' +
+          '.ttnow-settings-rail-foot { padding: 8px 8px 0; border-top: 1px solid var(--ttnow-line); font-size: 12px; color: var(--ttnow-muted); }\n' +
+          '.ttnow-settings-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--ttnow-surface); }\n' +
+          '.ttnow-settings-head {\n' +
+          '  display: flex; align-items: center; justify-content: space-between; gap: 12px;\n' +
+          '  height: 52px; padding: 0 20px; border-bottom: 1px solid var(--ttnow-line); flex-shrink: 0;\n' +
+          '}\n' +
+          '.ttnow-settings-pane-title { margin: 0; font-size: 14px; font-weight: 700; letter-spacing: -0.015em; color: var(--ttnow-ink); }\n' +
           '.ttnow-settings-close {\n' +
-          '  width: 30px; height: 30px; border-radius: 8px; border: 1px solid #2a2f42;\n' +
-          '  background: #1d2130; color: #f4f5f8; cursor: pointer; display: inline-flex;\n' +
-          '  align-items: center; justify-content: center; padding: 0;\n' +
-          '  transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1), transform 100ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '  width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--ttnow-line) !important;\n' +
+          '  background: transparent; color: var(--ttnow-muted); cursor: pointer; display: inline-flex;\n' +
+          '  align-items: center; justify-content: center; padding: 0; outline: none;\n' +
+          '  transition: background-color 120ms var(--ttnow-ease), color 120ms var(--ttnow-ease), transform 100ms var(--ttnow-ease);\n' +
           '}\n' +
-          '.ttnow-settings-close:active, .ttnow-settings-btn:active { transform: scale(0.97); }\n' +
-          '.ttnow-settings-section { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid #2a2f42; }\n' +
-          '.ttnow-settings-section-title { margin: 0; font-size: 12px; font-weight: 600; color: #9ea6bd; }\n' +
-          '.ttnow-settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n' +
-          '.ttnow-settings-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n' +
-          '.ttnow-settings-label { font-size: 13px; font-weight: 500; color: #f4f5f8; }\n' +
-          '.ttnow-settings-desc { font-size: 12px; color: #8c95ae; line-height: 1.35; }\n' +
+          '.ttnow-settings-close:active, .ttnow-settings-btn:active, .ttnow-swatch-card:active { transform: scale(0.97); }\n' +
+          '.ttnow-settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 20px 20px; }\n' +
+          '.ttnow-settings-section { display: flex; flex-direction: column; gap: 16px; }\n' +
+          '.ttnow-settings-section[hidden] { display: none; }\n' +
+          '.ttnow-settings-row {\n' +
+          '  display: flex; align-items: center; justify-content: space-between; gap: 16px;\n' +
+          '  padding-bottom: 16px; border-bottom: 1px solid var(--ttnow-line);\n' +
+          '}\n' +
+          '.ttnow-settings-row:last-child { padding-bottom: 0; border-bottom: 0; }\n' +
+          '.ttnow-settings-row[hidden] { display: none; }\n' +
+          '.ttnow-settings-row--banner {\n' +
+          '  padding: 12px; border-radius: 8px; border: 1px solid var(--ttnow-accent); background: var(--ttnow-accent-soft);\n' +
+          '}\n' +
+          '.ttnow-settings-row-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }\n' +
+          '.ttnow-settings-label { font-size: 13px; font-weight: 600; color: var(--ttnow-ink); }\n' +
+          '.ttnow-settings-desc { font-size: 12px; color: var(--ttnow-dim); line-height: 1.4; }\n' +
           '.ttnow-settings-toggle {\n' +
           '  position: relative; flex: 0 0 40px; width: 40px; height: 22px; appearance: none;\n' +
-          '  border-radius: 9999px; border: 1px solid #3d445e; background: #1d2130; cursor: pointer;\n' +
-          '  transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1), border-color 160ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '  border-radius: 9999px; border: 1px solid var(--ttnow-line-strong); background: var(--ttnow-surface-3); cursor: pointer;\n' +
+          '  transition: background-color 160ms var(--ttnow-ease), border-color 160ms var(--ttnow-ease);\n' +
           '}\n' +
           '.ttnow-settings-toggle::after {\n' +
           '  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;\n' +
-          '  border-radius: 9999px; background: #f4f5f8;\n' +
-          '  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '  border-radius: 9999px; background: var(--ttnow-ink);\n' +
+          '  transition: transform 160ms var(--ttnow-ease);\n' +
           '}\n' +
-          '.ttnow-settings-toggle:checked { background: #00d4e0; border-color: #00d4e0; }\n' +
-          '.ttnow-settings-toggle:checked::after { background: #071014; transform: translateX(18px); }\n' +
-          '.ttnow-settings-select {\n' +
-          '  height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3d445e;\n' +
-          '  background: #1d2130; color: #f4f5f8; font: 500 12.5px/1 inherit; cursor: pointer;\n' +
+          '.ttnow-settings-toggle:checked { background: var(--ttnow-accent); border-color: var(--ttnow-accent); }\n' +
+          '.ttnow-settings-toggle:checked::after { background: var(--ttnow-accent-ink); transform: translateX(18px); }\n' +
+          '.ttnow-swatch-group { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }\n' +
+          '.ttnow-swatch-card {\n' +
+          '  padding: 8px; border-radius: 10px; border: 1px solid var(--ttnow-line);\n' +
+          '  background: var(--ttnow-surface-2); color: var(--ttnow-ink); cursor: pointer;\n' +
+          '  display: flex; flex-direction: column; gap: 8px; text-align: left;\n' +
+          '  font: 500 12px/1.2 inherit;\n' +
+          '  transition: border-color 140ms var(--ttnow-ease), background-color 140ms var(--ttnow-ease), transform 100ms var(--ttnow-ease);\n' +
           '}\n' +
+          '.ttnow-swatch-card[aria-checked="true"] { border-color: var(--ttnow-accent); background: var(--ttnow-accent-soft); }\n' +
+          '.ttnow-swatch-preview { width: 100%; height: 40px; border-radius: 6px; border: 1px solid var(--ttnow-line-strong); position: relative; overflow: hidden; }\n' +
+          '.ttnow-swatch-preview[data-mode="match"] { background: #121212; }\n' +
+          '.ttnow-swatch-preview[data-mode="graphite"] { background: #232732; }\n' +
+          '.ttnow-swatch-preview[data-mode="amoled"] { background: #000000; }\n' +
+          '.ttnow-swatch-preview::before { content: ""; position: absolute; left: 8px; top: 8px; width: 28%; height: 24px; border-radius: 4px; background: rgba(245, 247, 251, 0.14); }\n' +
+          '.ttnow-swatch-preview[data-mode="match"]::before { background: #242424; }\n' +
+          '.ttnow-swatch-preview[data-mode="graphite"]::before { background: #313746; }\n' +
+          '.ttnow-swatch-preview[data-mode="amoled"]::before { background: #14161a; }\n' +
+          '.ttnow-swatch-preview::after { content: ""; position: absolute; left: 42%; right: 8px; top: 8px; height: 24px; border-radius: 4px; background: rgba(0, 212, 224, 0.24); }\n' +
+          '.ttnow-swatch-preview[data-mode="match"]::after { background: linear-gradient(135deg, rgba(254, 44, 85, 0.38), rgba(37, 244, 238, 0.24)); }\n' +
+          '.ttnow-swatch-preview[data-mode="graphite"]::after { background: rgba(148, 163, 184, 0.28); }\n' +
+          '.ttnow-swatch-preview[data-mode="amoled"]::after { background: rgba(0, 212, 224, 0.24); }\n' +
           '.ttnow-settings-btn {\n' +
-          '  height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid #3d445e;\n' +
-          '  background: #1d2130; color: #f4f5f8; font: 600 12.5px/1 inherit; cursor: pointer;\n' +
-          '  white-space: nowrap; transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1), transform 100ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '  height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--ttnow-line-strong);\n' +
+          '  background: var(--ttnow-surface-3); color: var(--ttnow-ink); font: 600 12px/1 inherit; cursor: pointer;\n' +
+          '  white-space: nowrap; transition: background-color 120ms var(--ttnow-ease), border-color 120ms var(--ttnow-ease), transform 100ms var(--ttnow-ease);\n' +
           '}\n' +
-          '.ttnow-settings-btn--primary { background: #00d4e0; border-color: #00d4e0; color: #071014; }\n' +
-          '.ttnow-settings-btn:disabled { opacity: 0.5; cursor: not-allowed; }\n' +
+          '.ttnow-settings-btn--primary { background: var(--ttnow-accent); border-color: var(--ttnow-accent); color: var(--ttnow-accent-ink); }\n' +
+          '.ttnow-settings-btn:disabled { opacity: 0.44; cursor: not-allowed; }\n' +
           '@media (hover: hover) and (pointer: fine) {\n' +
-          '  .ttnow-settings-close:hover, .ttnow-settings-btn:hover:not(:disabled) { background: #262b3e; }\n' +
-          '  .ttnow-settings-btn--primary:hover:not(:disabled) { background: #00b8c4; }\n' +
+          '  .ttnow-settings-tab:hover:not([aria-selected="true"]) { background: var(--ttnow-surface-2); color: var(--ttnow-ink); }\n' +
+          '  .ttnow-settings-close:hover, .ttnow-settings-btn:hover:not(:disabled) { background: var(--ttnow-hover); color: var(--ttnow-ink); }\n' +
+          '  .ttnow-settings-btn--primary:hover:not(:disabled) { background: #00e2ee; }\n' +
+          '  .ttnow-swatch-card:hover:not([aria-checked="true"]) { border-color: var(--ttnow-line-strong); }\n' +
           '}\n' +
-          '.ttnow-settings-close:focus-visible, .ttnow-settings-toggle:focus-visible, .ttnow-settings-select:focus-visible, .ttnow-settings-btn:focus-visible {\n' +
-          '  outline: 2px solid #00f2fe; outline-offset: 2px;\n' +
+          '.ttnow-settings-tab:focus-visible, .ttnow-settings-close:focus-visible, .ttnow-settings-toggle:focus-visible, .ttnow-swatch-card:focus-visible, .ttnow-settings-btn:focus-visible {\n' +
+          '  outline: 2px solid var(--ttnow-focus) !important; outline-offset: 2px !important;\n' +
           '}\n' +
-          '.ttnow-audio-status { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid #2a2f42; background: #0d0e15; }\n' +
-          '.ttnow-audio-label { flex: 0 0 132px; font-size: 12px; font-variant-numeric: tabular-nums; color: #9ea6bd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n' +
-          '.ttnow-audio-meter { flex: 1 1 auto; height: 6px; border-radius: 9999px; background: #1d2130; overflow: hidden; }\n' +
-          '.ttnow-audio-fill { width: 100%; height: 100%; border-radius: 9999px; background: #34d399; transform-origin: left center; transform: scaleX(0); transition: transform 120ms linear; }\n' +
-          '.ttnow-zoom-controls { display: inline-flex; align-items: center; gap: 6px; }\n' +
-          '.ttnow-zoom-val { min-width: 44px; text-align: center; font-size: 12.5px; font-variant-numeric: tabular-nums; color: #f4f5f8; }\n' +
-          '.ttnow-settings-update-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2f42; background: #0d0e15; font-size: 12px; color: #9ea6bd; }\n' +
-          '.ttnow-settings-update-box[hidden], .ttnow-settings-row[hidden] { display: none; }\n' +
-          '.ttnow-settings-update-notes { margin: 0; white-space: pre-wrap; color: #f4f5f8; line-height: 1.4; }\n' +
+          '.ttnow-audio-status { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; background: var(--ttnow-canvas); border: 1px solid var(--ttnow-line); }\n' +
+          '.ttnow-audio-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }\n' +
+          '.ttnow-audio-title { font-size: 12px; font-weight: 600; color: var(--ttnow-muted); }\n' +
+          '.ttnow-audio-label { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ttnow-ink); }\n' +
+          '.ttnow-audio-meter {\n' +
+          '  display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; width: 100%; height: 12px;\n' +
+          '}\n' +
+          '.ttnow-audio-seg { border-radius: 2px; background: var(--ttnow-surface-3); transition: background-color 100ms linear; }\n' +
+          '.ttnow-audio-seg[data-on="ok"] { background: var(--ttnow-ok); }\n' +
+          '.ttnow-audio-seg[data-on="warn"] { background: var(--ttnow-warn); }\n' +
+          '.ttnow-audio-seg[data-on="err"] { background: var(--ttnow-err); }\n' +
+          '.ttnow-zoom-controls { display: inline-flex; align-items: center; gap: 8px; }\n' +
+          '.ttnow-zoom-val { min-width: 44px; text-align: center; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ttnow-ink); }\n' +
+          '.ttnow-settings-update-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 10px; border: 1px solid var(--ttnow-line); background: var(--ttnow-canvas); font-size: 12px; color: var(--ttnow-muted); }\n' +
+          '.ttnow-settings-update-box[hidden] { display: none; }\n' +
+          '.ttnow-settings-update-notes { margin: 0; white-space: pre-wrap; color: var(--ttnow-ink); line-height: 1.45; }\n' +
           '.ttnow-settings-update-actions { display: flex; flex-wrap: wrap; gap: 8px; }\n' +
-          '.ttnow-shortcuts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 12px; color: #8c95ae; }\n' +
-          '.ttnow-shortcuts-grid code { color: #f4f5f8; background: #1d2130; border: 1px solid #2a2f42; border-radius: 4px; padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }\n' +
+          '.ttnow-shortcuts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; font-size: 12px; color: var(--ttnow-muted); }\n' +
+          '.ttnow-shortcuts-grid > div { display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--ttnow-line); }\n' +
+          '.ttnow-shortcuts-grid code { color: var(--ttnow-ink); background: var(--ttnow-surface-3); border: 1px solid var(--ttnow-line-strong); border-radius: 6px; padding: 4px 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; white-space: nowrap; }\n' +
+          '@media (max-width: 600px) {\n' +
+          '  .ttnow-settings-panel { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); height: min(560px, 88dvh); }\n' +
+          '  .ttnow-settings-rail { border-right: 0; border-bottom: 1px solid var(--ttnow-line); padding: 12px; gap: 8px; }\n' +
+          '  .ttnow-settings-nav { flex-direction: row; overflow-x: auto; gap: 4px; }\n' +
+          '  .ttnow-settings-tab { width: auto; flex-shrink: 0; padding: 0 12px; }\n' +
+          '  .ttnow-settings-rail-foot { display: none; }\n' +
+          '  .ttnow-swatch-group { grid-template-columns: minmax(0, 1fr); }\n' +
+          '  .ttnow-shortcuts-grid { grid-template-columns: minmax(0, 1fr); }\n' +
+          '}\n' +
           '@media (prefers-reduced-motion: reduce) {\n' +
-          '  .ttnow-download-btn, #tiktok-now-toast, .ttnow-titlebar-btn, .ttnow-settings-close, .ttnow-settings-toggle, .ttnow-settings-toggle::after, .ttnow-settings-btn, .ttnow-audio-fill { transition: none !important; }\n' +
-          '  .ttnow-download-btn:active, .ttnow-settings-close:active, .ttnow-settings-btn:active { transform: none !important; }\n' +
+          '  .ttnow-download-btn, #tiktok-now-toast, .ttnow-titlebar-btn, .ttnow-settings-modal, .ttnow-settings-panel, .ttnow-settings-tab, .ttnow-settings-close, .ttnow-settings-toggle, .ttnow-settings-toggle::after, .ttnow-settings-btn, .ttnow-swatch-card, .ttnow-audio-seg { transition: none !important; }\n' +
+          '  .ttnow-download-btn:active, .ttnow-settings-close:active, .ttnow-settings-btn:active, .ttnow-swatch-card:active { transform: none !important; }\n' +
           '}\n' +
           '::-webkit-scrollbar { width: 8px; height: 8px; }\n' +
           '::-webkit-scrollbar-track { background: #0d0e15; }\n' +
@@ -1341,7 +1431,8 @@
           var u = window.__UNIVERSAL_DATA_FOR_REHYDRATION__;
           var scope = u && u.__DEFAULT_SCOPE__;
           if (scope) {
-            var detail = scope['webapp.video-detail'] && scope['webapp.video-detail'].itemInfo && scope['webapp.video-detail'].itemInfo.itemStruct;
+            var detailNode = scope['webapp.video-detail'] || scope['webapp.photo-detail'];
+            var detail = detailNode && detailNode.itemInfo && detailNode.itemInfo.itemStruct;
             if (detail && (!targetId || String(detail.id) === targetId)) {
               return JSON.stringify(detail);
             }
@@ -1477,17 +1568,25 @@
         return raw && raw !== 'i' ? raw : '';
       }
 
+      function isPlaceholderMediaUrl(url) {
+        return /tiktok_web_login_static|\/webapp-desktop\/playback\d*\.mp4/i.test(String(url || ''));
+      }
+
       function extractSeedFromDom(container, mediaEl, postUrl, videoIdOverride) {
-        var scope = container || (mediaEl && mediaEl.parentElement) || document;
+        var scope = container || (mediaEl && mediaEl.parentElement) || null;
+        if (!scope) return '';
+        var isPhotoUrl = /\/photo\//i.test(String(postUrl || ''));
         var items = [];
         var seen = new Set();
-        var vids = scope.querySelectorAll('video');
-        for (var i = 0; i < vids.length; i++) {
-          var v = vids[i];
-          var src = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
-          if (src && /^https?:\/\//i.test(src) && !seen.has(src)) {
-            seen.add(src);
-            items.push({ kind: 'video', thumbnailUrl: v.poster || '', urls: [src] });
+        if (!isPhotoUrl) {
+          var vids = scope.querySelectorAll('video');
+          for (var i = 0; i < vids.length; i++) {
+            var v = vids[i];
+            var src = v.currentSrc || v.src || (v.querySelector('source') && v.querySelector('source').src) || '';
+            if (src && /^https?:\/\//i.test(src) && !isPlaceholderMediaUrl(src) && !seen.has(src)) {
+              seen.add(src);
+              items.push({ kind: 'video', thumbnailUrl: v.poster || '', urls: [src] });
+            }
           }
         }
         if (!items.length) {
@@ -2334,7 +2433,7 @@
           return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" style="pointer-events:none"><line x1="2" y1="6.5" x2="10" y2="6.5"/></svg>';
         }
         if (kind === 'restore') {
-          return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.15" aria-hidden="true" style="pointer-events:none"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.6"/><path d="M4 3.5V2.3a.3.3 0 0 1 .3-.3h5.4a.3.3 0 0 1 .3.3v5.4a.3.3 0 0 1-.3.3H8.5"/></svg>';
+          return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1" aria-hidden="true" style="pointer-events:none"><rect x="1.5" y="4.5" width="6" height="6"/><path d="M4 4.5V1.5h6.5v6.5H7.5"/></svg>';
         }
         if (kind === 'maximize') {
           return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" style="pointer-events:none"><rect x="2" y="2" width="8" height="8" rx="0.6"/></svg>';
@@ -2572,8 +2671,9 @@
 
       function openSettingsModal(opts) {
         if (state.settingsModal) {
-          if (opts && opts.checkUpdates && typeof state.settingsModal.runUpdateCheck === 'function') {
-            state.settingsModal.runUpdateCheck();
+          if (opts && opts.checkUpdates) {
+            if (typeof state.settingsModal.selectTab === 'function') state.settingsModal.selectTab('updates');
+            if (typeof state.settingsModal.runUpdateCheck === 'function') state.settingsModal.runUpdateCheck();
           }
           return;
         }
@@ -2584,7 +2684,7 @@
         overlay.setAttribute('role', 'dialog');
         overlay.setAttribute('aria-modal', 'true');
         overlay.setAttribute('aria-label', 'TikTok-Now Settings');
-        if (window.__ttnowDisableBackdropBlur) overlay.setAttribute('data-no-blur', '1');
+        overlay.setAttribute('data-open', '0');
 
         ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'dblclick'].forEach(function (evt) {
           overlay.addEventListener(evt, function (ev) { ev.stopPropagation(); });
@@ -2601,32 +2701,91 @@
 
         var panel = document.createElement('div');
         panel.className = 'ttnow-settings-panel';
+        panel.setAttribute('tabindex', '-1');
 
-        var head = document.createElement('div');
-        head.className = 'ttnow-settings-head';
+        var rail = document.createElement('div');
+        rail.className = 'ttnow-settings-rail';
         var title = document.createElement('h2');
         title.className = 'ttnow-settings-title';
         title.textContent = 'Settings';
+        rail.appendChild(title);
+
+        var nav = document.createElement('div');
+        nav.className = 'ttnow-settings-nav';
+        nav.setAttribute('role', 'tablist');
+        nav.setAttribute('aria-label', 'Settings sections');
+        rail.appendChild(nav);
+
+        var mod = isMacPlatform() ? 'Cmd' : 'Ctrl';
+        var railFoot = document.createElement('div');
+        railFoot.className = 'ttnow-settings-rail-foot';
+        railFoot.textContent = mod + '+, to open';
+        rail.appendChild(railFoot);
+
+        var main = document.createElement('div');
+        main.className = 'ttnow-settings-main';
+        var head = document.createElement('div');
+        head.className = 'ttnow-settings-head';
+        var paneTitle = document.createElement('h3');
+        paneTitle.className = 'ttnow-settings-pane-title';
+        paneTitle.textContent = 'General';
         var closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.className = 'ttnow-settings-close';
         closeBtn.setAttribute('aria-label', 'Close Settings');
         closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
         closeBtn.addEventListener('click', closeSettingsModal);
-        head.appendChild(title);
+        head.appendChild(paneTitle);
         head.appendChild(closeBtn);
-        panel.appendChild(head);
+        main.appendChild(head);
 
-        function makeSection(label) {
-          var sec = document.createElement('div');
-          sec.className = 'ttnow-settings-section';
-          var st = document.createElement('h3');
-          st.className = 'ttnow-settings-section-title';
-          st.textContent = label;
-          sec.appendChild(st);
-          panel.appendChild(sec);
-          return sec;
+        var body = document.createElement('div');
+        body.className = 'ttnow-settings-body';
+        main.appendChild(body);
+        panel.appendChild(rail);
+        panel.appendChild(main);
+
+        var tabDefs = [
+          { id: 'general', label: 'General', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>' },
+          { id: 'audio', label: 'Audio', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>' },
+          { id: 'appearance', label: 'Appearance', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>' },
+          { id: 'updates', label: 'Updates', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>' },
+          { id: 'shortcuts', label: 'Shortcuts', icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h2M11 10h2M16 10h2M7 14h10"/></svg>' }
+        ];
+        var panes = {};
+        var tabBtns = {};
+
+        function selectTab(id) {
+          tabDefs.forEach(function (def) {
+            var active = def.id === id;
+            if (tabBtns[def.id]) tabBtns[def.id].setAttribute('aria-selected', active ? 'true' : 'false');
+            if (panes[def.id]) panes[def.id].hidden = !active;
+            if (active) paneTitle.textContent = def.label;
+          });
         }
+
+        tabDefs.forEach(function (def) {
+          var tb = document.createElement('button');
+          tb.type = 'button';
+          tb.className = 'ttnow-settings-tab';
+          tb.setAttribute('role', 'tab');
+          tb.setAttribute('aria-selected', def.id === 'general' ? 'true' : 'false');
+          tb.innerHTML = def.icon;
+          var lbl = document.createElement('span');
+          lbl.textContent = def.label;
+          tb.appendChild(lbl);
+          tb.addEventListener('click', function () { selectTab(def.id); });
+          nav.appendChild(tb);
+          tabBtns[def.id] = tb;
+
+          var pane = document.createElement('div');
+          pane.className = 'ttnow-settings-section';
+          pane.setAttribute('role', 'tabpanel');
+          pane.setAttribute('aria-label', def.label);
+          pane.hidden = def.id !== 'general';
+          body.appendChild(pane);
+          panes[def.id] = pane;
+        });
 
         function makeToggleRow(parent, label, desc, checked, onChange) {
           var row = document.createElement('label');
@@ -2654,10 +2813,10 @@
           return input;
         }
 
-        // Window & Controls
-        var winSec = makeSection('Window and controls');
+        // General pane
+        var winSec = panes.general;
         var restartRow = document.createElement('div');
-        restartRow.className = 'ttnow-settings-row';
+        restartRow.className = 'ttnow-settings-row ttnow-settings-row--banner';
         restartRow.hidden = true;
         var restartText = document.createElement('span');
         restartText.className = 'ttnow-settings-desc';
@@ -2700,8 +2859,8 @@
         );
         winSec.appendChild(restartRow);
 
-        // Audio + Live Peak Meter
-        var audioSec = makeSection('Audio');
+        // Audio pane
+        var audioSec = panes.audio;
         makeToggleRow(
           audioSec,
           'Start videos muted',
@@ -2726,19 +2885,41 @@
             });
           }
         );
-        var meterRow = document.createElement('div');
-        meterRow.className = 'ttnow-audio-status';
+        var meterCard = document.createElement('div');
+        meterCard.className = 'ttnow-audio-status';
+        var meterHead = document.createElement('div');
+        meterHead.className = 'ttnow-audio-head';
+        var meterTitle = document.createElement('span');
+        meterTitle.className = 'ttnow-audio-title';
+        meterTitle.textContent = 'Output peak meter';
         var meterLabel = document.createElement('span');
         meterLabel.className = 'ttnow-audio-label';
         meterLabel.textContent = 'Checking audio...';
+        meterHead.appendChild(meterTitle);
+        meterHead.appendChild(meterLabel);
         var meterTrack = document.createElement('div');
         meterTrack.className = 'ttnow-audio-meter';
-        var meterFill = document.createElement('div');
-        meterFill.className = 'ttnow-audio-fill';
-        meterTrack.appendChild(meterFill);
-        meterRow.appendChild(meterLabel);
-        meterRow.appendChild(meterTrack);
-        audioSec.appendChild(meterRow);
+        var meterSegs = [];
+        for (var segIdx = 0; segIdx < 16; segIdx++) {
+          var seg = document.createElement('span');
+          seg.className = 'ttnow-audio-seg';
+          meterTrack.appendChild(seg);
+          meterSegs.push(seg);
+        }
+        meterCard.appendChild(meterHead);
+        meterCard.appendChild(meterTrack);
+        audioSec.appendChild(meterCard);
+
+        function paintMeter(level) {
+          var lit = Math.max(0, Math.min(16, Math.round((level || 0) * 16)));
+          for (var i = 0; i < meterSegs.length; i++) {
+            if (i < lit) {
+              meterSegs[i].setAttribute('data-on', i >= 13 ? 'err' : (i >= 10 ? 'warn' : 'ok'));
+            } else {
+              meterSegs[i].removeAttribute('data-on');
+            }
+          }
+        }
 
         function pollAudioStatus() {
           if (!state.settingsModal || state.settingsModal.overlay !== overlay) return;
@@ -2748,67 +2929,90 @@
             var pct = Math.round(((s && s.peak) || 0) * 100);
             if (s && s.muted) {
               meterLabel.textContent = s.userMuted ? 'Muted (app)' : (s.hiddenMuted ? 'Muted (hidden)' : 'Muted (OS mixer)');
-              meterFill.style.background = '#f87171';
-              meterFill.style.transform = 'scaleX(0)';
+              paintMeter(0);
             } else if (!activeVid && pct === 0) {
               meterLabel.textContent = 'Idle (no video)';
-              meterFill.style.background = '#34d399';
-              meterFill.style.transform = 'scaleX(0)';
+              paintMeter(0);
             } else if (activeVid && activeVid.muted) {
               meterLabel.textContent = 'Video muted';
-              meterFill.style.background = '#fbbf24';
-              meterFill.style.transform = 'scaleX(0.15)';
+              paintMeter(0);
             } else {
               meterLabel.textContent = (s && s.supported) ? ('Active ' + pct + '%') : 'Active';
-              meterFill.style.background = '#34d399';
-              meterFill.style.transform = 'scaleX(' + Math.max(0.05, Math.min(1, (s && s.peak) || 0.2)) + ')';
+              paintMeter(Math.max(0, Math.min(1, (s && s.peak) || 0)));
             }
           }).catch(function () {
             meterLabel.textContent = 'Audio status unavailable';
+            paintMeter(0);
           });
         }
         pollAudioStatus();
         state.audioPollTimer = setInterval(pollAudioStatus, 600);
 
-        // Appearance & Zoom
-        var lookSec = makeSection('Appearance and zoom');
-        var appRow = document.createElement('div');
-        appRow.className = 'ttnow-settings-row';
-        var appText = document.createElement('span');
-        appText.className = 'ttnow-settings-row-text';
-        var appLbl = document.createElement('span');
-        appLbl.className = 'ttnow-settings-label';
-        appLbl.textContent = 'Theme surface';
-        var appDesc = document.createElement('span');
-        appDesc.className = 'ttnow-settings-desc';
-        appDesc.textContent = 'Choose Match TikTok, soft graphite, or true AMOLED black.';
-        appText.appendChild(appLbl);
-        appText.appendChild(appDesc);
-        var appSel = document.createElement('select');
-        appSel.className = 'ttnow-settings-select';
-        appSel.setAttribute('aria-label', 'Theme surface');
-        [['match', 'Match TikTok'], ['graphite', 'Dark Graphite'], ['amoled', 'AMOLED Black']].forEach(function (pair) {
-          var o = document.createElement('option');
-          o.value = pair[0];
-          o.textContent = pair[1];
-          appSel.appendChild(o);
-        });
-        appSel.value = state.settings.appearance || 'match';
-        appSel.addEventListener('change', function () {
-          var prev = state.settings.appearance;
-          saveSettingsPatch({ appearance: appSel.value }).catch(function () {
-            appSel.value = prev;
+        // Appearance pane (visual swatches + zoom stepper)
+        var lookSec = panes.appearance;
+        var swatchBlock = document.createElement('div');
+        swatchBlock.className = 'ttnow-settings-row-text';
+        var swatchLbl = document.createElement('span');
+        swatchLbl.className = 'ttnow-settings-label';
+        swatchLbl.textContent = 'Theme surface';
+        var swatchDesc = document.createElement('span');
+        swatchDesc.className = 'ttnow-settings-desc';
+        swatchDesc.textContent = 'Choose Match TikTok, soft graphite, or pure AMOLED black.';
+        swatchBlock.appendChild(swatchLbl);
+        swatchBlock.appendChild(swatchDesc);
+        lookSec.appendChild(swatchBlock);
+
+        var swatchGroup = document.createElement('div');
+        swatchGroup.className = 'ttnow-swatch-group';
+        swatchGroup.setAttribute('role', 'radiogroup');
+        swatchGroup.setAttribute('aria-label', 'Theme surface');
+        var swatchButtons = [];
+        function syncSwatches(activeMode) {
+          swatchButtons.forEach(function (pair) {
+            pair.btn.setAttribute('aria-checked', pair.mode === activeMode ? 'true' : 'false');
           });
+        }
+        [['match', 'Match TikTok'], ['graphite', 'Dark Graphite'], ['amoled', 'AMOLED Black']].forEach(function (pair) {
+          var mode = pair[0];
+          var sb = document.createElement('button');
+          sb.type = 'button';
+          sb.className = 'ttnow-swatch-card';
+          sb.setAttribute('role', 'radio');
+          sb.setAttribute('aria-checked', (state.settings.appearance || 'match') === mode ? 'true' : 'false');
+          var prevEl = document.createElement('span');
+          prevEl.className = 'ttnow-swatch-preview';
+          prevEl.setAttribute('data-mode', mode);
+          prevEl.setAttribute('aria-hidden', 'true');
+          var textEl = document.createElement('span');
+          textEl.textContent = pair[1];
+          sb.appendChild(prevEl);
+          sb.appendChild(textEl);
+          sb.addEventListener('click', function () {
+            var prev = state.settings.appearance || 'match';
+            syncSwatches(mode);
+            saveSettingsPatch({ appearance: mode }).then(function () {
+              syncSwatches(state.settings.appearance || 'match');
+            }).catch(function () {
+              syncSwatches(prev);
+            });
+          });
+          swatchButtons.push({ mode: mode, btn: sb });
+          swatchGroup.appendChild(sb);
         });
-        appRow.appendChild(appText);
-        appRow.appendChild(appSel);
-        lookSec.appendChild(appRow);
+        lookSec.appendChild(swatchGroup);
 
         var zoomRow = document.createElement('div');
         zoomRow.className = 'ttnow-settings-row';
+        var zoomText = document.createElement('span');
+        zoomText.className = 'ttnow-settings-row-text';
         var zoomLbl = document.createElement('span');
         zoomLbl.className = 'ttnow-settings-label';
         zoomLbl.textContent = 'Page zoom';
+        var zoomDesc = document.createElement('span');
+        zoomDesc.className = 'ttnow-settings-desc';
+        zoomDesc.textContent = 'Saved automatically across restarts.';
+        zoomText.appendChild(zoomLbl);
+        zoomText.appendChild(zoomDesc);
         var zoomControls = document.createElement('div');
         zoomControls.className = 'ttnow-zoom-controls';
         var zOut = document.createElement('button');
@@ -2832,12 +3036,12 @@
         zoomControls.appendChild(zVal);
         zoomControls.appendChild(zIn);
         zoomControls.appendChild(zReset);
-        zoomRow.appendChild(zoomLbl);
+        zoomRow.appendChild(zoomText);
         zoomRow.appendChild(zoomControls);
         lookSec.appendChild(zoomRow);
 
-        // Updates
-        var updSec = makeSection('Updates');
+        // Updates pane
+        var updSec = panes.updates;
         makeToggleRow(
           updSec,
           'Check for updates automatically',
@@ -2857,7 +3061,7 @@
         checkDesc.textContent = 'Updates are verified against SHA-256 checksums before opening the folder.';
         var checkBtn = document.createElement('button');
         checkBtn.type = 'button';
-        checkBtn.className = 'ttnow-settings-btn';
+        checkBtn.className = 'ttnow-settings-btn ttnow-settings-btn--primary';
         checkBtn.textContent = 'Check for Updates';
         checkRow.appendChild(checkDesc);
         checkRow.appendChild(checkBtn);
@@ -2930,9 +3134,8 @@
         }
         checkBtn.addEventListener('click', runUpdateCheck);
 
-        // Shortcuts reference
-        var keySec = makeSection('Keyboard shortcuts');
-        var mod = isMacPlatform() ? 'Cmd' : 'Ctrl';
+        // Shortcuts pane
+        var keySec = panes.shortcuts;
         var grid = document.createElement('div');
         grid.className = 'ttnow-shortcuts-grid';
         [
@@ -2950,8 +3153,10 @@
           var row = document.createElement('div');
           var k = document.createElement('code');
           k.textContent = pair[0];
+          var lbl = document.createElement('span');
+          lbl.textContent = pair[1];
           row.appendChild(k);
-          row.appendChild(document.createTextNode(' ' + pair[1]));
+          row.appendChild(lbl);
           grid.appendChild(row);
         });
         keySec.appendChild(grid);
@@ -2980,10 +3185,18 @@
           }
         }
         document.addEventListener('keydown', onKey, true);
-        state.settingsModal = { overlay: overlay, prevFocus: prevFocus, onKey: onKey, runUpdateCheck: runUpdateCheck };
+        state.settingsModal = { overlay: overlay, prevFocus: prevFocus, onKey: onKey, selectTab: selectTab, runUpdateCheck: runUpdateCheck };
         document.body.appendChild(overlay);
-        closeBtn.focus({ preventScroll: true });
-        if (opts && opts.checkUpdates) runUpdateCheck();
+        requestAnimationFrame(function () {
+          if (state.settingsModal && state.settingsModal.overlay === overlay) {
+            overlay.setAttribute('data-open', '1');
+          }
+        });
+        if (opts && opts.checkUpdates) {
+          selectTab('updates');
+          runUpdateCheck();
+        }
+        panel.focus({ preventScroll: true });
       }
 
       window.__ttnowOpenSettings = openSettingsModal;

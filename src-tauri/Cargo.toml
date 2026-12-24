@@ -1,6 +1,6 @@
 [package]
 name = "tiktok-now"
-version = "2.2.0"
+version = "2.3.0"
 description = "TikTok-Now Desktop Client (Powered by Tauri v2 + Rust)"
 authors = ["@benedictusrey"]
 edition = "2021"
@@ -12,23 +12,40 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "TikTok-Now"
 path = "src/main.rs"
+required-features = ["tauri-app"]
+
+# Built as an example target so Tauri's Windows/macOS bundler only packages TikTok-Now;
+# Electron-for-Linux compiles it with `--no-default-features --example tiktok-now-backend`.
+[[example]]
+name = "tiktok-now-backend"
+path = "src/backend_bin.rs"
+test = true
 
 [features]
-devtools = ["tauri/devtools"]
+default = ["tauri-app"]
+tauri-app = [
+    "dep:tauri",
+    "dep:tauri-plugin-autostart",
+    "dep:open",
+    "dep:windows",
+    "dep:webview2-com",
+    "dep:webkit2gtk",
+    "dep:x11-dl",
+]
+devtools = ["tauri-app", "tauri/devtools"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-autostart = "2"
-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+url = "2"
 
-thiserror = "1"
-open = "5.3"
+tauri = { version = "2", features = ["tray-icon"], optional = true }
+tauri-plugin-autostart = { version = "2", optional = true }
+open = { version = "5.3", optional = true }
 
 # Windows-only: Core Audio session mute/unmute/branding for the process tree (audio.rs),
 # DWM window geometry (geometry.rs), and WebView2 suspend/resume (webview_sleep.rs).
@@ -36,7 +53,7 @@ open = "5.3"
 # non-Windows code paths fail to compile against windows-core 0.61 (imp module
 # is #[cfg(windows)]). Ungated, it breaks macOS/Linux CI builds.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = [
+windows = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Media_Audio",
@@ -47,12 +64,12 @@ windows = { version = "0.61", features = [
 ] }
 # WebView2 suspend/low-mem on hide (webview_sleep.rs). Pinned to the version
 # wry 0.55 links so COM interfaces match the platform webview.
-webview2-com = "=0.38.2"
+webview2-com = { version = "=0.38.2", optional = true }
 
 # Linux-only: WebKitGTK runtime tuning and DRI3 probe (lib.rs).
 [target.'cfg(target_os = "linux")'.dependencies]
-webkit2gtk = "2"
-x11-dl = "2"
+webkit2gtk = { version = "2", optional = true }
+x11-dl = { version = "2", optional = true }
 
 [profile.release]
 opt-level = 3

@@ -8,6 +8,11 @@
   const urlHint = document.getElementById("url-hint");
   const pasteBtn = document.getElementById("paste-btn");
   const inspectBtn = document.getElementById("inspect-btn");
+  const cancelBtn = document.getElementById("cancel-btn");
+  const shortcutsBtn = document.getElementById("shortcuts-btn");
+  const shortcutsModal = document.getElementById("shortcuts-modal");
+  const shortcutsCloseBtn = document.getElementById("shortcuts-close-btn");
+  const ffmpegHint = document.getElementById("ffmpeg-hint");
   const openFolderBtn = document.getElementById("open-folder-btn");
   const slideStrip = document.getElementById("slide-strip");
   const slideSelect = document.getElementById("slide-select");
@@ -62,9 +67,38 @@
   let previewPanY = 0;
   let lastAutoClipboardUrl = "";
   let queuedContext = null;
+  let opGen = 0;
+  let activeJobId = "";
+  let copyStemTimer = null;
+  let prevShortcutsFocus = null;
+  let lastProgressDone = 0;
+  let lastProgressTotal = 0;
+
+  const RESERVED_WIN_STEMS = new Set([
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+  ]);
+
+  function sanitizeSegment(raw, maxLen) {
+    const cleaned = String(raw || "")
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .replace(/^[._]+|[._]+$/g, "")
+      .slice(0, maxLen)
+      .replace(/[._]+$/g, "");
+    if (!cleaned) return "";
+    const base = cleaned.split(".")[0].toUpperCase();
+    return RESERVED_WIN_STEMS.has(base) ? `_${cleaned}` : cleaned;
+  }
+
+  function formatKindTag(item, fmt) {
+    if (fmt?.ext === "gif" || item?.kind === "gif") return "GIF";
+    if (item?.kind === "video") return "MP4";
+    return (fmt?.ext || "JPG").toUpperCase();
+  }
 
   function invoke(command, args = {}) {
-    const fn = window.__TAURI__?.core?.invoke;
+    const fn = window.__ttnowBridge?.invoke || window.__TAURI__?.core?.invoke;
     if (typeof fn !== "function") {
       return Promise.reject(new Error("TikTok-Now native bridge is unavailable."));
     }
@@ -74,7 +108,22 @@
   function isTikTokPostLink(text) {
     const clean = String(text || "").trim();
     if (/^\d{15,22}$/.test(clean)) return true;
-    return /https?:\/\/(?:www\.|m\.|vm\.|vt\.)?tiktok\.com\/(?:@[^/\s]+\/(?:video|photo)\/\d+|t\/[A-Za-z0-9_-]+|[A-Za-z0-9_-]{6,})/i.test(clean);
+    try {
+      const u = new URL(clean);
+      if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+      const host = u.hostname.toLowerCase();
+      if (host === "vm.tiktok.com" || host === "vt.tiktok.com") {
+        return /^\/[A-Za-z0-9_-]{4,}\/?$/.test(u.pathname);
+      }
+      if (host !== "tiktok.com" && host !== "www.tiktok.com" && host !== "m.tiktok.com") {
+        return false;
+      }
+      return /^\/@[^/\s]+\/(?:video|photo)\/\d{10,22}\/?$/i.test(u.pathname)
+        || /^\/t\/[A-Za-z0-9_-]{4,}\/?$/i.test(u.pathname)
+        || /^\/v\/\d{10,22}(?:\.html)?\/?$/i.test(u.pathname);
+    } catch {
+      return false;
+    }
   }
 
   function setStatus(message, tone = "", showOpenFolder = false) {
@@ -87,13 +136,18 @@
   function setProgress(completed, total) {
     if (!progressTrack || !progressFill) return;
     if (!Number.isFinite(completed) || !Number.isFinite(total) || total <= 0) {
+      lastProgressDone = 0;
+      lastProgressTotal = 0;
       progressTrack.hidden = true;
-      progressFill.style.width = "0%";
+      progressFill.style.transform = "scaleX(0)";
       return;
     }
-    const pct = Math.max(0, Math.min(100, Math.round((completed / total) * 100)));
+    lastProgressDone = completed;
+    lastProgressTotal = total;
+    const ratio = Math.max(0, Math.min(1, completed / total));
     progressTrack.hidden = false;
-    progressFill.style.width = `${pct}%`;
+    progressTrack.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    progressFill.style.transform = `scaleX(${ratio})`;
   }
 
   function setPreviewEmptyMessage(text, state = "idle") {
@@ -127,18 +181,19 @@
 
   function formatOutputPattern(post, item, slideIndex) {
     if (!post || !item) return "username-YYYYMMDD-videoId.mp4";
-    const user = String(post.username || "tiktok")
-      .trim()
-      .replace(/[^A-Za-z0-9._]+/g, "_")
-      .replace(/^[._]+|[._]+$/g, "")
-      .slice(0, 36) || "tiktok";
+    const user = sanitizeSegment(post.username, 36) || "tiktok";
     const isoDigits = String(post.createdAt || "").slice(0, 10).replace(/\D+/g, "");
     const datePart = isoDigits.length === 8
       ? isoDigits
       : new Date().toISOString().slice(0, 10).replace(/\D+/g, "");
-    const idPart = post.videoId || "post";
+    const idPart = sanitizeSegment(post.videoId, 24) || "post";
     const fmt = selectedFormatForItem(item);
-    const ext = fmt?.ext || (item.kind === "image" ? "jpg" : item.kind === "gif" ? "gif" : "mp4");
+    const effectiveKind = fmt?.ext === "gif" ? "gif" : item.kind;
+    const ext = effectiveKind === "gif"
+      ? "gif"
+      : effectiveKind === "video"
+        ? "mp4"
+        : (fmt?.ext || "jpg");
     const total = post.items?.length || 0;
     const slideNum = total >= 10 ? String(slideIndex + 1).padStart(2, "0") : String(slideIndex + 1);
     const suffix = total > 1 ? `-slide-${slideNum}` : "";
@@ -169,8 +224,8 @@
     } else if (item.kind === "video") {
       const codec = fmt?.codecs ? fmt.codecs.toUpperCase() : "";
       const bitrate = fmt?.bandwidth >= 1000 ? `${Math.round(fmt.bandwidth / 1000)} kbps` : "";
-      const meta = [codec, bitrate].filter(Boolean).join(" \u00b7 ")
-        || (currentPost?.ffmpegAvailable ? "AAC 192 kbps \u00b7 MP4 / M4A" : "MP4 stream");
+      const meta = [codec, bitrate].filter(Boolean).join(" ")
+        || (currentPost?.ffmpegAvailable ? "AAC 192 kbps MP4 / M4A" : "MP4 stream");
       audioSpecPreview.textContent = dims ? `${dims} (${meta})` : meta;
     } else {
       audioSpecPreview.textContent = dims ? `${dims} Still image` : "Original resolution image";
@@ -184,9 +239,44 @@
     busy = nextBusy;
     if (statusFooter) statusFooter.setAttribute("data-busy", nextBusy ? "1" : "0");
     if (postSection) postSection.setAttribute("aria-busy", nextBusy ? "true" : "false");
-    if (!nextBusy) setProgress(0, 0);
+    if (cancelBtn) cancelBtn.hidden = !nextBusy;
     inspectBtn.disabled = nextBusy;
+    if (pasteBtn) pasteBtn.disabled = nextBusy;
+    if (clearUrlBtn) clearUrlBtn.disabled = nextBusy;
+    if (captionInput) captionInput.disabled = nextBusy;
+    urlInput.disabled = nextBusy;
     inspectBtn.textContent = nextBusy && labelMode === "inspect" ? "Inspecting..." : "Inspect Link";
+    if (!nextBusy && lastProgressTotal > 0 && lastProgressDone < lastProgressTotal) {
+      setProgress(0, 0);
+    }
+    updateActionButtons();
+  }
+
+  function resetPostView() {
+    currentPost = null;
+    slideSelect.replaceChildren();
+    formatSelect.replaceChildren();
+    if (slideStrip) {
+      slideStrip.replaceChildren();
+      slideStrip.hidden = true;
+    }
+    if (postSummary) {
+      postSummary.textContent = "Waiting for a link. Open Downloader from the feed or paste a TikTok post URL.";
+    }
+    if (captionInput) captionInput.value = "";
+    if (engineBadge) {
+      engineBadge.textContent = "MP4 Direct";
+      engineBadge.setAttribute("data-ready", "idle");
+    }
+    if (outputNamePreview) outputNamePreview.textContent = "username-YYYYMMDD-videoId.mp4";
+    if (audioSpecPreview) audioSpecPreview.textContent = "Original resolution";
+    if (ffmpegHint) ffmpegHint.hidden = true;
+    setProgress(0, 0);
+    removePreviewThumb();
+    if (previewTag) previewTag.hidden = true;
+    if (previewEmpty) previewEmpty.hidden = false;
+    setPreviewEmptyMessage("Preview loads automatically on inspection", "idle");
+    inspectBtn.classList.add("primary");
     updateActionButtons();
   }
 
@@ -222,6 +312,10 @@
     if (nextSlideBtn) nextSlideBtn.disabled = busy || !hasPost || items.length <= 1 || slideIdx >= items.length - 1;
     downloadSelectedBtn.disabled = busy || !hasPost;
     downloadBundleBtn.disabled = busy || !hasPost;
+    inspectBtn.classList.toggle("primary", !hasPost);
+    if (ffmpegHint) {
+      ffmpegHint.hidden = !hasPost || !hasAnyVideo || Boolean(currentPost?.ffmpegAvailable);
+    }
     if (actionsGrid) {
       if (!hasAnyVideo) actionsGrid.setAttribute("data-image-only", "1");
       else actionsGrid.removeAttribute("data-image-only");
@@ -263,15 +357,29 @@
         btn.disabled = busy;
       });
     }
-    if (copyStemBtn) copyStemBtn.disabled = busy || !hasPost;
+    if (copyStemBtn) copyStemBtn.disabled = !hasPost;
     const hasCaptionOrPost = Boolean(currentPost || captionInput.value.trim());
-    copyCaptionBtn.disabled = busy || !captionInput.value.trim();
+    copyCaptionBtn.disabled = !captionInput.value.trim();
     saveCaptionBtn.disabled = busy || !hasCaptionOrPost;
     updateCaptionCounter();
   }
 
-  function applyPreviewZoomTransform() {
+  function clampPreviewPan() {
+    if (!previewBox || previewZoom <= 1.001) {
+      previewPanX = 0;
+      previewPanY = 0;
+      return;
+    }
+    const maxX = Math.max(0, ((previewBox.clientWidth || 320) * (previewZoom - 1)) / 2);
+    const maxY = Math.max(0, ((previewBox.clientHeight || 260) * (previewZoom - 1)) / 2);
+    previewPanX = Math.max(-maxX, Math.min(maxX, previewPanX));
+    previewPanY = Math.max(-maxY, Math.min(maxY, previewPanY));
+  }
+
+  function applyPreviewZoomTransform(smooth = false) {
+    clampPreviewPan();
     if (previewThumb) {
+      previewThumb.classList.toggle("is-smooth-zoom", smooth);
       previewThumb.style.transform = previewZoom > 1.001
         ? `translate(${previewPanX}px, ${previewPanY}px) scale(${previewZoom})`
         : "";
@@ -285,22 +393,23 @@
     }
   }
 
-  function resetPreviewZoom() {
+  function resetPreviewZoom(smooth = false) {
     previewZoom = 1;
     previewPanX = 0;
     previewPanY = 0;
-    applyPreviewZoomTransform();
+    applyPreviewZoomTransform(smooth);
   }
 
-  function setPreviewZoom(nextZoom) {
+  function setPreviewZoom(nextZoom, smooth = false) {
     if (!previewThumb || currentSlideItem()?.kind !== "image") return;
     const clamped = Math.max(1, Math.min(4, Math.round(nextZoom * 100) / 100));
-    previewZoom = clamped;
-    if (clamped <= 1.001) {
-      previewPanX = 0;
-      previewPanY = 0;
+    if (previewZoom > 1.001 && clamped > 1.001) {
+      const ratio = (clamped - 1) / (previewZoom - 1);
+      previewPanX *= ratio;
+      previewPanY *= ratio;
     }
-    applyPreviewZoomTransform();
+    previewZoom = clamped;
+    applyPreviewZoomTransform(smooth);
   }
 
   function syncPreviewZoomBar(showZoom) {
@@ -334,16 +443,13 @@
     }
 
     const fmt = selectedFormatForItem(item);
-    const kindTag = fmt?.ext === "gif" || item.kind === "gif"
-      ? "GIF"
-      : item.kind === "video"
-        ? "MP4"
-        : (fmt?.ext || "JPG").toUpperCase();
+    const kindTag = formatKindTag(item, fmt);
     previewTag.textContent = (currentPost?.items?.length || 0) > 1
       ? `${slideIndex + 1} / ${currentPost.items.length} ${kindTag}`
       : kindTag;
     previewTag.hidden = false;
     const isImageItem = item.kind === "image";
+    if (!isImageItem) syncPreviewZoomBar(false);
 
     const thumbCandidates = [
       item.thumbnailUrl,
@@ -358,6 +464,9 @@
         previewThumb.alt = "Selected TikTok media preview";
         previewBox.prepend(previewThumb);
       }
+      previewThumb.hidden = true;
+      previewEmpty.hidden = false;
+      setPreviewEmptyMessage("Loading preview...", "loading");
       previewThumb.onload = () => {
         if (previewThumb) previewThumb.hidden = false;
         previewEmpty.hidden = true;
@@ -375,10 +484,6 @@
         setPreviewEmptyMessage("Preview unavailable. Formats are ready to save.", "unavailable");
       };
       previewThumb.src = thumbCandidates[0];
-      previewThumb.hidden = false;
-      previewEmpty.hidden = true;
-      previewBox.setAttribute("data-state", "ready");
-      syncPreviewZoomBar(isImageItem);
     } else {
       removePreviewThumb();
       previewEmpty.hidden = false;
@@ -428,6 +533,7 @@
         img.alt = "";
         img.loading = "lazy";
         img.src = thumbSrc;
+        img.onerror = () => img.remove();
         btn.appendChild(img);
       }
       const num = document.createElement("span");
@@ -493,7 +599,7 @@
     if (total > 1) {
       return `Ready: ${total} media items detected. Viewing item ${itemNum}.`;
     }
-    return items[0].kind === "gif"
+    return items[0]?.kind === "gif"
       ? "Ready: animated GIF detected."
       : "Ready: video stream detected.";
   }
@@ -600,33 +706,31 @@
       setStatus("Paste a TikTok post URL first.", "warn");
       return;
     }
-    if (currentPost && targetUrl !== currentPost.postUrl) {
-      currentPost = null;
-      slideSelect.replaceChildren();
-      formatSelect.replaceChildren();
-      updateActionButtons();
+    if (!currentPost || targetUrl !== currentPost.postUrl) {
+      resetPostView();
     }
+    const myGen = ++opGen;
     setBusy(true, "inspect");
-    if (previewBox && !previewThumb && previewBox.getAttribute("data-state") !== "ready") {
-      previewEmpty.hidden = false;
-      setPreviewEmptyMessage("Inspecting post media and caption...", "loading");
-    }
+    previewEmpty.hidden = false;
+    setPreviewEmptyMessage("Inspecting post media and caption...", "loading");
     setStatus("Inspecting TikTok post formats, resolution variants, and caption...");
     try {
       const post = await invoke("inspect_tiktok_post", {
         url: targetUrl,
         seedPayloadJson: seedPayloadJson || null
       });
+      if (myGen !== opGen) return;
       renderPost(post, targetUrl, ctx);
       setStatus(formatReadyStatus(post, currentSlideIndex()), "ok");
     } catch (error) {
-      if (previewBox && previewBox.getAttribute("data-state") === "loading") {
-        setPreviewEmptyMessage("Preview loads automatically on inspection", "idle");
-      }
+      if (myGen !== opGen) return;
+      resetPostView();
       setStatus(error?.message || String(error), "err");
     } finally {
-      setBusy(false);
-      await drainQueuedContext();
+      if (myGen === opGen) {
+        setBusy(false);
+        await drainQueuedContext();
+      }
     }
   }
 
@@ -657,8 +761,7 @@
             url: ctx.url || "",
             payloadJson: ctx.payloadJson || null,
             itemIndex: ctx.itemIndex ?? null,
-            itemHint: ctx.itemHint || null,
-            theme: ctx.theme || null
+            itemHint: ctx.itemHint || null
           };
           return;
         }
@@ -677,10 +780,15 @@
     if (busy) return;
     try {
       const clip = await navigator.clipboard?.readText?.();
-      if (clip && clip.trim()) {
-        urlInput.value = clip.trim();
+      const clean = String(clip || "").trim();
+      if (clean) {
+        urlInput.value = clean;
         updateUrlControls();
-        await inspectUrl(clip.trim());
+        if (isTikTokPostLink(clean)) {
+          await inspectUrl(clean);
+        } else {
+          setStatus("Clipboard text is not a recognized TikTok post link.", "warn");
+        }
         return;
       }
     } catch {}
@@ -693,20 +801,44 @@
       if (busy) return;
       urlInput.value = "";
       updateUrlControls();
+      resetPostView();
+      setStatus("Ready.");
       urlInput.focus();
+    });
+  }
+
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => {
+      if (!busy) return;
+      const jobToCancel = activeJobId;
+      opGen += 1;
+      activeDownloadMode = "";
+      activeJobId = "";
+      if (jobToCancel) {
+        invoke("cancel_download", { jobId: jobToCancel }).catch(() => {});
+      }
+      setProgress(0, 0);
+      setBusy(false);
+      if (!currentPost) resetPostView();
+      setStatus(
+        jobToCancel
+          ? "Cancelling download..."
+          : "Cancelled current request.",
+        "warn"
+      );
+      drainQueuedContext();
     });
   }
 
   urlInput.addEventListener("input", updateUrlControls);
 
-  urlInput.addEventListener("paste", () => {
+  urlInput.addEventListener("paste", event => {
+    const pasted = String(event.clipboardData?.getData("text") || "").trim();
+    if (!pasted || busy || !isTikTokPostLink(pasted)) return;
     window.setTimeout(() => {
       updateUrlControls();
-      const pasted = urlInput.value.trim();
-      if (pasted && !busy && isTikTokPostLink(pasted)) {
-        inspectUrl(pasted);
-      }
-    }, 25);
+      if (!busy) inspectUrl(pasted);
+    }, 0);
   });
 
   inspectBtn.addEventListener("click", () => inspectUrl());
@@ -727,20 +859,21 @@
     previewZoomInBtn.addEventListener("click", () => setPreviewZoom(previewZoom + 0.15));
   }
   if (previewZoomResetBtn) {
-    previewZoomResetBtn.addEventListener("click", resetPreviewZoom);
+    previewZoomResetBtn.addEventListener("click", () => resetPreviewZoom(true));
   }
   if (previewBox) {
     previewBox.addEventListener("wheel", event => {
       if (!previewThumb || currentSlideItem()?.kind !== "image") return;
       if (previewZoom <= 1 && event.deltaY > 0) return;
       event.preventDefault();
-      setPreviewZoom(previewZoom + (event.deltaY < 0 ? 0.15 : -0.15));
+      const delta = Math.max(-0.35, Math.min(0.35, -event.deltaY * 0.002));
+      setPreviewZoom(previewZoom + delta, false);
     }, { passive: false });
     previewBox.addEventListener("dblclick", event => {
       if (event.target.closest?.(".preview-zoom-bar")) return;
       if (!previewThumb || currentSlideItem()?.kind !== "image") return;
-      if (previewZoom > 1.05) resetPreviewZoom();
-      else setPreviewZoom(2);
+      if (previewZoom > 1.05) resetPreviewZoom(true);
+      else setPreviewZoom(2, true);
     });
     let panning = false;
     let panStartX = 0;
@@ -771,12 +904,64 @@
     window.addEventListener("blur", () => endPan());
   }
 
+  function openShortcutsModal() {
+    if (!shortcutsModal) return;
+    prevShortcutsFocus = document.activeElement;
+    shortcutsModal.hidden = false;
+    shortcutsCloseBtn?.focus({ preventScroll: true });
+  }
+
+  function closeShortcutsModal() {
+    if (!shortcutsModal || shortcutsModal.hidden) return;
+    shortcutsModal.hidden = true;
+    prevShortcutsFocus?.focus?.({ preventScroll: true });
+    prevShortcutsFocus = null;
+  }
+
+  shortcutsBtn?.addEventListener("click", openShortcutsModal);
+  shortcutsCloseBtn?.addEventListener("click", closeShortcutsModal);
+  shortcutsModal?.addEventListener("click", event => {
+    if (event.target === shortcutsModal) closeShortcutsModal();
+  });
+
   window.addEventListener("keydown", event => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "l") {
-      event.preventDefault();
-      urlInput.focus();
-      urlInput.select();
+    if (shortcutsModal && !shortcutsModal.hidden) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeShortcutsModal();
+        return;
+      }
+      if (event.key === "Tab") {
+        event.preventDefault();
+        shortcutsCloseBtn?.focus({ preventScroll: true });
+        return;
+      }
+      event.stopPropagation();
       return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+      const k = event.key.toLowerCase();
+      if (k === "l") {
+        event.preventDefault();
+        urlInput.focus();
+        urlInput.select();
+        return;
+      }
+      if (k === "+" || k === "=" || event.code === "Equal" || event.code === "NumpadAdd") {
+        event.preventDefault();
+        invoke("adjust_zoom", { action: "in" }).catch(() => {});
+        return;
+      }
+      if (k === "-" || k === "_" || event.code === "Minus" || event.code === "NumpadSubtract") {
+        event.preventDefault();
+        invoke("adjust_zoom", { action: "out" }).catch(() => {});
+        return;
+      }
+      if (k === "0" || event.code === "Digit0" || event.code === "Numpad0") {
+        event.preventDefault();
+        invoke("adjust_zoom", { action: "reset" }).catch(() => {});
+        return;
+      }
     }
     const activeEl = document.activeElement;
     const activeTag = activeEl?.tagName;
@@ -839,11 +1024,7 @@
       const idx = currentSlideIndex();
       const fmt = selectedFormatForItem(item);
       if (previewTag) {
-        const kindTag = fmt?.ext === "gif" || item.kind === "gif"
-          ? "GIF"
-          : item.kind === "video"
-            ? "MP4"
-            : (fmt?.ext || "JPG").toUpperCase();
+        const kindTag = formatKindTag(item, fmt);
         previewTag.textContent = (currentPost?.items?.length || 0) > 1
           ? `${idx + 1} / ${currentPost.items.length} ${kindTag}`
           : kindTag;
@@ -862,7 +1043,12 @@
       try {
         await navigator.clipboard?.writeText?.(stem);
         copyStemBtn.textContent = "Copied";
-        window.setTimeout(() => { copyStemBtn.textContent = "Copy"; }, 1200);
+        setStatus("Copied output file name to clipboard.", "ok");
+        if (copyStemTimer) window.clearTimeout(copyStemTimer);
+        copyStemTimer = window.setTimeout(() => {
+          copyStemTimer = null;
+          copyStemBtn.textContent = "Copy";
+        }, 1200);
       } catch {
         setStatus("Could not write to clipboard.", "warn");
       }
@@ -892,6 +1078,7 @@
       ffmpegAvailable: false,
       items: []
     };
+    const myGen = ++opGen;
     setBusy(true, "save");
     setStatus("Saving caption (.txt) to Downloads/TikTok-Now...");
     try {
@@ -901,12 +1088,16 @@
         subfolder: null,
         fileStem: null
       });
+      if (myGen !== opGen) return;
       setStatus(`Saved caption to ${savedPath}`, "ok", true);
     } catch (error) {
+      if (myGen !== opGen) return;
       setStatus(error?.message || String(error), "err");
     } finally {
-      setBusy(false);
-      await drainQueuedContext();
+      if (myGen === opGen) {
+        setBusy(false);
+        await drainQueuedContext();
+      }
     }
   });
 
@@ -914,6 +1105,9 @@
     if (busy || !currentPost) return;
     const itemIndex = currentSlideIndex();
     const formatId = formatSelect.value || null;
+    const myGen = ++opGen;
+    const jobId = `dl-${Date.now()}-${myGen}`;
+    activeJobId = jobId;
     activeDownloadMode = mode;
     setBusy(true, "download");
     if (mode === "audio") {
@@ -936,23 +1130,34 @@
         itemIndex,
         formatId,
         mode,
-        customCaption: captionInput.value
+        customCaption: captionInput.value,
+        jobId
       });
+      if (myGen !== opGen) return;
       if (mode === "bundle") {
         setProgress(currentPost.items.length, currentPost.items.length);
         const dest = result.subfolder ? `Downloads/TikTok-Now/${result.subfolder}` : "Downloads/TikTok-Now";
-        const msg = `Saved ${result.savedPaths.length} file(s)${result.captionPath ? " + caption.txt" : ""} to ${dest}`;
+        const extras = [
+          result.captionPath ? "caption.txt" : "",
+          result.metadataPath ? "metadata.json" : ""
+        ].filter(Boolean);
+        const extraSuffix = extras.length ? ` + ${extras.join(" + ")}` : "";
+        const msg = `Saved ${result.savedPaths.length} file(s)${extraSuffix} to ${dest}`;
         setStatus(result.warning ? `${msg}\nNote: ${result.warning}` : msg, result.warning ? "warn" : "ok", true);
       } else {
         const msg = `Saved ${result.savedPaths[0] || "file"}`;
         setStatus(result.warning ? `${msg}\nNote: ${result.warning}` : msg, result.warning ? "warn" : "ok", true);
       }
     } catch (error) {
+      if (myGen !== opGen) return;
       setStatus(error?.message || String(error), "err");
     } finally {
-      activeDownloadMode = "";
-      setBusy(false);
-      await drainQueuedContext();
+      if (myGen === opGen) {
+        activeDownloadMode = "";
+        activeJobId = "";
+        setBusy(false);
+        await drainQueuedContext();
+      }
     }
   }
 
@@ -962,9 +1167,12 @@
   }
   downloadBundleBtn.addEventListener("click", () => runDownload("bundle"));
 
-  if (typeof window.__TAURI__?.event?.listen === "function") {
-    window.__TAURI__.event.listen("downloader-progress", event => {
+  const listenFn = window.__ttnowBridge?.listen || window.__TAURI__?.event?.listen;
+  if (typeof listenFn === "function") {
+    listenFn("downloader-progress", event => {
       if (!busy || activeDownloadMode !== "bundle") return;
+      const payloadJob = event?.payload?.jobId;
+      if (activeJobId && payloadJob && payloadJob !== activeJobId) return;
       const completed = Number(event?.payload?.completed);
       const total = Number(event?.payload?.total);
       if (Number.isFinite(completed) && Number.isFinite(total) && total > 0) {

@@ -1,66 +1,89 @@
 document.addEventListener('DOMContentLoaded', () => {
   const statusText = document.getElementById('status-text');
   const retryBtn = document.getElementById('retry-btn');
+  const spinner = document.getElementById('spinner');
   const taglineText = document.getElementById('tagline-text');
 
   const captions = [
-    'Bringing the beat to your desktop 🎵',
-    'Infinite scroll, zero clutter 🚀',
-    'Ready for your daily dose of dopamine? ✨',
-    'Fast, lightweight & powered by Rust ⚡',
-    'Experience TikTok at peak performance 🎬'
+    'Fast desktop playback with zero clutter',
+    'Smart audio control and native zoom',
+    'Powered by Rust across every platform'
   ];
 
+  const reducedMotion = () =>
+    Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
   let captionIdx = 0;
-  const taglineTimer = setInterval(() => {
-    if (!taglineText) return;
-    taglineText.style.opacity = '0';
-    setTimeout(() => {
-      captionIdx = (captionIdx + 1) % captions.length;
-      taglineText.textContent = captions[captionIdx];
-      taglineText.style.opacity = '1';
-    }, 400);
-  }, 2000);
+  let swapTimer = null;
+  const taglineTimer = reducedMotion()
+    ? null
+    : setInterval(() => {
+        if (!taglineText || launched || reducedMotion()) return;
+        taglineText.style.opacity = '0';
+        swapTimer = setTimeout(() => {
+          swapTimer = null;
+          if (launched) return;
+          captionIdx = (captionIdx + 1) % captions.length;
+          taglineText.textContent = captions[captionIdx];
+          taglineText.style.opacity = '1';
+        }, 180);
+      }, 2400);
 
   let launched = false;
+  let stallTimer = null;
+
+  function clearTimers() {
+    if (taglineTimer) clearInterval(taglineTimer);
+    if (swapTimer) {
+      clearTimeout(swapTimer);
+      swapTimer = null;
+    }
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  }
+
+  function setOfflineUi(message) {
+    if (spinner) spinner.hidden = true;
+    if (retryBtn) retryBtn.hidden = false;
+    if (statusText) statusText.textContent = message;
+  }
 
   function launch() {
     if (launched) return;
     launched = true;
-    clearInterval(taglineTimer);
+    clearTimers();
     window.removeEventListener('online', launch);
-    if (statusText) statusText.textContent = 'Redirecting to TikTok...';
-    // v2.1.0: `location.replace` instead of `location.href` — the splash page is
-    // dropped from the session history, so Back/Alt+Left never lands on a dead
-    // splash that immediately re-redirects. Combined with the shorter delay
-    // (350 ms instead of 2200 ms) this makes the launch feel near-instant
-    // without losing the animated splash frame.
+    if (spinner) spinner.hidden = false;
+    if (retryBtn) retryBtn.hidden = true;
+    if (statusText) statusText.textContent = 'Opening TikTok...';
+    stallTimer = setTimeout(() => {
+      launched = false;
+      setOfflineUi('Taking longer than expected. Check your connection and retry.');
+    }, 8000);
     setTimeout(() => {
       window.location.replace('https://www.tiktok.com/');
-    }, 350);
+    }, 320);
   }
 
-  function checkOnlineAndRedirect() {
+  function checkOnlineAndRedirect(fromRetry = false) {
     if (launched) return;
     if (navigator.onLine) {
       launch();
       return;
     }
-    // Offline: show the retry affordance AND auto-recover the moment the OS
-    // reports connectivity back (previously the user had to notice and click).
-    if (statusText) statusText.textContent = 'No internet connection detected.';
-    if (retryBtn) retryBtn.style.display = 'inline-block';
+    const stamp = fromRetry ? ' (checked ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ')' : '';
+    setOfflineUi('No internet connection detected.' + stamp);
     window.addEventListener('online', launch);
   }
 
   if (retryBtn) {
     retryBtn.addEventListener('click', () => {
       if (launched) return;
-      // Immediate re-evaluation: the OS 'online' event + this check replace the
-      // old blind 1 s timeout, so a working connection is never left waiting.
-      checkOnlineAndRedirect();
+      checkOnlineAndRedirect(true);
     });
   }
 
-  checkOnlineAndRedirect();
+  checkOnlineAndRedirect(false);
 });

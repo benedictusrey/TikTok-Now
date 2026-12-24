@@ -11,56 +11,70 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Manager, Url};
+#[cfg(feature = "tauri-app")]
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
+use url::Url;
+
+pub use crate::util::{
+    apply_no_window, replace_file_atomically, system_curl_bin, unique_temp_path_near,
+};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-#[allow(dead_code)]
-pub fn default_user_agent() -> &'static str {
-    DEFAULT_UA
+/// Cooperative cancellation registry for active download jobs.
+#[derive(Default)]
+pub struct DownloadCancelState {
+    jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
-/// Hide child console windows on Windows when spawning `curl.exe` or `ffmpeg.exe`.
-pub fn apply_no_window(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+impl DownloadCancelState {
+    pub fn begin_job(&self, job_id: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(job_id.to_string(), Arc::clone(&flag));
+        flag
     }
-    #[cfg(not(windows))]
-    let _ = cmd;
-}
 
-/// Resolve the OS-native `curl` binary, avoiding third-party shims on Windows.
-pub fn system_curl_bin() -> String {
-    #[cfg(windows)]
-    {
-        let root = env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
-        format!("{root}\\System32\\curl.exe")
-    }
-    #[cfg(not(windows))]
-    {
-        let sys_curl = Path::new("/usr/bin/curl");
-        if sys_curl.is_file() {
-            return sys_curl.to_string_lossy().into_owned();
+    pub fn cancel_job(&self, job_id: &str) -> bool {
+        if let Some(flag) = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(job_id)
+        {
+            flag.store(true, Ordering::Release);
+            return true;
         }
-        "curl".to_string()
+        false
     }
+
+    pub fn finish_job(&self, job_id: &str) {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(job_id);
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return Err("Download cancelled.".to_string());
+    }
+    Ok(())
 }
 
 /// Return true if the base filename stem is a Windows reserved DOS device name.
@@ -111,9 +125,6 @@ pub struct MediaFormat {
     pub fallback_urls: Vec<String>,
 }
 
-#[allow(dead_code)]
-pub type VideoFormat = MediaFormat;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaItem {
@@ -122,9 +133,6 @@ pub struct MediaItem {
     pub thumbnail_url: Option<String>,
     pub formats: Vec<MediaFormat>,
 }
-
-#[allow(dead_code)]
-pub type MediaItemSpec = MediaItem;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -254,11 +262,15 @@ pub fn is_safe_http_url(url: &str) -> bool {
         && !trimmed.contains(['\r', '\n', '\0'])
 }
 
-/// Returns true only for first-party TikTok web/API hosts that may receive TikTok session cookies.
+/// Returns true only for HTTPS first-party TikTok web/API hosts that may receive session cookies.
 pub fn is_tiktok_app_host(url: &str) -> bool {
     Url::parse(url.trim())
         .ok()
-        .filter(|parsed| parsed.username().is_empty() && parsed.password().is_none())
+        .filter(|parsed| {
+            parsed.scheme().eq_ignore_ascii_case("https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
         .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
         .is_some_and(|host| host == "tiktok.com" || host.ends_with(".tiktok.com"))
 }
@@ -296,21 +308,9 @@ fn is_tiktok_cdn_host(host: &str) -> bool {
         "snssdk.com",
         "amemv.com",
     ];
-    if EXACT_SUFFIXES
+    EXACT_SUFFIXES
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
-    {
-        return true;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    if labels.len() >= 2 {
-        let sld = labels[labels.len() - 2];
-        let tld = labels[labels.len() - 1];
-        if (sld == "tiktokcdn" || sld.starts_with("tiktokcdn-")) && tld == "com" {
-            return true;
-        }
-    }
-    false
 }
 
 pub fn is_tiktok_media_url(url: &str) -> bool {
@@ -389,13 +389,10 @@ fn sanitize_media_url(raw: &str) -> Option<String> {
     }
 }
 
-fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect()
-}
-
 pub fn is_tiktok_shortlink(input: &str) -> bool {
+    if !is_safe_http_url(input) || !is_tiktok_share_url(input) {
+        return false;
+    }
     let Ok(parsed) = Url::parse(input.trim()) else {
         return false;
     };
@@ -539,7 +536,7 @@ fn extract_tag_inner(block: &str, tag: &str) -> Option<String> {
 pub fn video_codec_rank(codecs: &str) -> u8 {
     let c = codecs.trim().to_ascii_lowercase();
     if c.is_empty() {
-        return 2;
+        return 0;
     }
     if c.contains("avc1") || c.contains("avc3") || c.contains("h264") {
         4
@@ -551,11 +548,11 @@ pub fn video_codec_rank(codecs: &str) -> u8 {
     {
         3
     } else if c.contains("vp09") || c.contains("vp9") || c.contains("vp8") {
-        1
-    } else if c.contains("av01") || c.contains("av1") {
-        0
-    } else {
         2
+    } else if c.contains("av01") || c.contains("av1") {
+        1
+    } else {
+        0
     }
 }
 
@@ -1163,8 +1160,12 @@ fn node_is_tiktok_item(val: &Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
-    let has_id = obj.get("id").and_then(|v| v.as_str()).is_some()
-        || obj.get("aweme_id").and_then(|v| v.as_str()).is_some();
+    let has_id = obj
+        .get("id")
+        .is_some_and(|v| v.as_str().is_some() || v.as_u64().is_some())
+        || obj
+            .get("aweme_id")
+            .is_some_and(|v| v.as_str().is_some() || v.as_u64().is_some());
     if !has_id {
         return false;
     }
@@ -1326,7 +1327,6 @@ pub fn extract_post_from_json_text_with_user(
     None
 }
 
-#[allow(dead_code)]
 pub fn extract_post_from_json_text(
     raw: &str,
     video_hint: Option<&str>,
@@ -1360,12 +1360,25 @@ fn find_meta_content(html: &str, attr_name: &str, attr_value: &str) -> Option<St
 
 fn find_script_inner_by_id<'a>(html: &'a str, id_name: &str) -> Option<&'a str> {
     let lower = html.to_ascii_lowercase();
-    let needle = format!("id=\"{}\"", id_name.to_ascii_lowercase());
-    let needle_sq = format!("id='{}'", id_name.to_ascii_lowercase());
-    let idx = lower.find(&needle).or_else(|| lower.find(&needle_sq))?;
-    let gt = lower[idx..].find('>')? + idx + 1;
-    let end = lower[gt..].find("</script>")? + gt;
-    Some(html[gt..end].trim())
+    let target = id_name.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<script") {
+        let abs = pos + rel;
+        let Some(gt_rel) = lower[abs..].find('>') else {
+            break;
+        };
+        let tag = &html[abs..abs + gt_rel + 1];
+        let body_start = abs + gt_rel + 1;
+        pos = body_start;
+        let matched = read_xml_attr(tag, "id")
+            .map(|v| v.eq_ignore_ascii_case(&target))
+            .unwrap_or(false);
+        if matched {
+            let end = lower[body_start..].find("</script>")? + body_start;
+            return Some(html[body_start..end].trim());
+        }
+    }
+    None
 }
 
 pub fn extract_post_from_html_with_user(
@@ -1496,7 +1509,6 @@ pub fn extract_post_from_html_with_user(
     })
 }
 
-#[allow(dead_code)]
 pub fn extract_post_from_html(
     html: &str,
     video_hint: Option<&str>,
@@ -1621,7 +1633,11 @@ pub fn is_complete_inspected_post(
     post: &InspectedPost,
     requested_video_id: Option<&str>,
 ) -> bool {
-    if post.username.trim().is_empty() || post.video_id.trim().is_empty() || post.items.is_empty() {
+    if post.username.trim().is_empty()
+        || post.video_id.trim().is_empty()
+        || post.items.is_empty()
+        || (post.created_at.trim().is_empty() && post.music_url.is_none())
+    {
         return false;
     }
     if let Some(vid) = requested_video_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1631,10 +1647,10 @@ pub fn is_complete_inspected_post(
     }
     post.items.iter().all(|item| {
         !item.formats.is_empty()
-            && item
-                .formats
-                .iter()
-                .all(|fmt| !fmt.video_url.trim().is_empty())
+            && item.formats.iter().all(|fmt| {
+                !fmt.video_url.trim().is_empty()
+                    && (item.kind != "video" || (fmt.width > 0 && fmt.height > 0))
+            })
     })
 }
 
@@ -1687,10 +1703,7 @@ fn find_ffmpeg_in_paths_and_candidates(
 pub fn find_ffmpeg_binary() -> Option<PathBuf> {
     #[cfg(windows)]
     let extra = {
-        let mut list = vec![
-            PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
-            PathBuf::from(r"C:\ProgramData\HP\LCDDisplayHelper\bin\ffmpeg.exe"),
-        ];
+        let mut list = vec![PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe")];
         if let Ok(local_app) = env::var("LOCALAPPDATA") {
             list.push(PathBuf::from(local_app).join(r"Microsoft\WinGet\Links\ffmpeg.exe"));
         }
@@ -1864,11 +1877,6 @@ pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
 
 pub fn is_valid_image_header(bytes: &[u8]) -> bool {
     detect_image_format(bytes).is_some()
-}
-
-#[allow(dead_code)]
-pub fn sniff_image_extension(bytes: &[u8]) -> &'static str {
-    detect_image_format(bytes).map(|f| f.ext).unwrap_or("jpg")
 }
 
 pub fn replace_path_extension(path: &Path, new_ext: &str) -> PathBuf {
@@ -2129,6 +2137,7 @@ pub fn mux_video_audio_ffmpeg_with_streams(
     audio_path: &Path,
     out_path: &Path,
     preprobed_video: Option<&MediaStreamsInfo>,
+    use_shortest: bool,
 ) -> Result<(), String> {
     let owned_v;
     let v_streams = match preprobed_video {
@@ -2183,7 +2192,10 @@ pub fn mux_video_audio_ffmpeg_with_streams(
             "44100".into(),
         ]);
     }
-    args.extend(["-shortest".into(), "-movflags".into(), "+faststart".into()]);
+    if use_shortest {
+        args.push("-shortest".into());
+    }
+    args.extend(["-movflags".into(), "+faststart".into()]);
     run_ffmpeg_to_atomic_output(ffmpeg, args, out_path, "mux", "mp4", "muxing")
 }
 
@@ -2193,7 +2205,7 @@ pub fn mux_video_audio_ffmpeg(
     audio_path: &Path,
     out_path: &Path,
 ) -> Result<(), String> {
-    mux_video_audio_ffmpeg_with_streams(ffmpeg, video_path, audio_path, out_path, None)
+    mux_video_audio_ffmpeg_with_streams(ffmpeg, video_path, audio_path, out_path, None, true)
 }
 
 pub fn normalize_video_mp4_with_streams(
@@ -2216,7 +2228,15 @@ pub fn normalize_video_mp4_with_streams(
     }
     if streams.audio_state == Mp4AudioState::Missing {
         if let Some(aud) = fallback_audio_path {
-            mux_video_audio_ffmpeg_with_streams(ffmpeg, input_path, aud, out_path, Some(streams))?;
+            // Music fallback clips can be shorter than the video; keep the full video duration.
+            mux_video_audio_ffmpeg_with_streams(
+                ffmpeg,
+                input_path,
+                aud,
+                out_path,
+                Some(streams),
+                false,
+            )?;
             return Ok(None);
         }
     }
@@ -2367,34 +2387,11 @@ pub fn convert_mp4_to_gif_ffmpeg(
         "-i".into(),
         input_mp4.as_os_str().to_os_string(),
         "-vf".into(),
-        "split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg".into(),
+        "fps=15,scale='min(480,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=floyd_steinberg".into(),
         "-loop".into(),
         "0".into(),
     ];
     run_ffmpeg_to_atomic_output(ffmpeg, args, out_gif, "gif", "gif", "GIF conversion")
-}
-
-#[allow(dead_code)]
-pub fn convert_image_ffmpeg(
-    ffmpeg: &Path,
-    input_path: &Path,
-    out_path: &Path,
-    target_ext: &str,
-) -> Result<(), String> {
-    let mut args: Vec<std::ffi::OsString> = vec![
-        "-y".into(),
-        "-i".into(),
-        input_path.as_os_str().to_os_string(),
-        "-frames:v".into(),
-        "1".into(),
-    ];
-    if target_ext.eq_ignore_ascii_case("jpg") || target_ext.eq_ignore_ascii_case("jpeg") {
-        args.extend(["-q:v".into(), "1".into(), "-qmin".into(), "1".into()]);
-    } else if target_ext.eq_ignore_ascii_case("png") {
-        args.extend(["-c:v".into(), "png".into(), "-compression_level".into(), "6".into()]);
-    }
-    let ext = target_ext.trim_start_matches('.');
-    run_ffmpeg_to_atomic_output(ffmpeg, args, out_path, "imgconv", ext, "image conversion")
 }
 
 pub fn download_hls_to_mp4_ffmpeg(
@@ -2407,6 +2404,8 @@ pub fn download_hls_to_mp4_ffmpeg(
     }
     let args: Vec<std::ffi::OsString> = vec![
         "-y".into(),
+        "-rw_timeout".into(),
+        "15000000".into(),
         "-user_agent".into(),
         DEFAULT_UA.into(),
         "-referer".into(),
@@ -2432,11 +2431,35 @@ fn is_alpha_or_lossless_pix_fmt(pix_fmt: &str) -> bool {
     .any(|pat| lower.contains(pat))
 }
 
+fn resolve_collision_path(path: &Path, allow_overwrite: bool) -> Result<PathBuf, String> {
+    if allow_overwrite || !path.exists() {
+        return Ok(path.to_path_buf());
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("TikTok-Now");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    for n in 2u32..10_000 {
+        let candidate = if ext.is_empty() {
+            parent.join(format!("{stem}-{n}"))
+        } else {
+            parent.join(format!("{stem}-{n}.{ext}"))
+        };
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err("Too many existing files with the same name in Downloads/TikTok-Now.".to_string())
+}
+
 /// Sniff downloaded image bytes and pass through JPG/PNG/GIF verbatim, converting WebP/AVIF/HEIC only when FFmpeg is present.
 pub fn normalize_image_file(
     ffmpeg: Option<&Path>,
     input_path: &Path,
     target_path: &Path,
+    allow_overwrite: bool,
 ) -> Result<PathBuf, String> {
     let head = read_file_head(input_path, 64)?;
     let detected = detect_image_format(&head).ok_or_else(|| {
@@ -2449,7 +2472,8 @@ pub fn normalize_image_file(
     ) || ffmpeg.is_none();
 
     if passthrough {
-        let final_path = replace_path_extension(target_path, detected.ext);
+        let final_path =
+            resolve_collision_path(&replace_path_extension(target_path, detected.ext), allow_overwrite)?;
         if !paths_refer_to_same_file(input_path, &final_path) {
             let temp_copy = unique_temp_media_path_near(&final_path, "imgcopy", detected.ext);
             if let Err(err) = fs::copy(input_path, &temp_copy) {
@@ -2470,7 +2494,8 @@ pub fn normalize_image_file(
         is_alpha_or_lossless_pix_fmt(&streams.pix_fmt)
     };
     let out_ext = if use_png { "png" } else { "jpg" };
-    let final_path = replace_path_extension(target_path, out_ext);
+    let final_path =
+        resolve_collision_path(&replace_path_extension(target_path, out_ext), allow_overwrite)?;
     let mut args: Vec<std::ffi::OsString> = vec![
         "-y".into(),
         "-i".into(),
@@ -2660,13 +2685,7 @@ pub fn cookie_header_from_pairs(pairs: &[(String, String)]) -> Option<String> {
     (!cookie_parts.is_empty()).then(|| cookie_parts.join("; "))
 }
 
-#[allow(dead_code)]
-pub fn cookie_header_and_csrf_from_pairs(
-    pairs: &[(String, String)],
-) -> (Option<String>, Option<String>) {
-    (cookie_header_from_pairs(pairs), None)
-}
-
+#[cfg(feature = "tauri-app")]
 pub fn tiktok_auth_cookies(app: &AppHandle, main_window_label: &str) -> Option<String> {
     let mut pairs = Vec::new();
     if let Some(win) = app.get_webview_window(main_window_label) {
@@ -2704,18 +2723,49 @@ pub fn build_curl_stdin_headers(cookie_header: Option<&str>) -> Vec<u8> {
     buf.into_bytes()
 }
 
+fn cookie_for_hop<'a>(url: &str, cookie_header: Option<&'a str>) -> Option<&'a str> {
+    if is_tiktok_app_host(url) {
+        cookie_header
+    } else {
+        None
+    }
+}
+
+fn split_curl_write_out(raw: &[u8]) -> (Vec<u8>, u16, String) {
+    const MARKER: &[u8] = b"\n__TTNOW_META__:";
+    let text = String::from_utf8_lossy(raw);
+    if let Some(pos) = text.rfind("\n__TTNOW_META__:") {
+        let body = raw[..pos].to_vec();
+        let meta = &text[pos + MARKER.len()..];
+        let mut parts = meta.splitn(2, ':');
+        let code = parts.next().unwrap_or("").trim().parse::<u16>().unwrap_or(0);
+        let redir = parts.next().unwrap_or("").trim().to_string();
+        return (body, code, redir);
+    }
+    (raw.to_vec(), 0, String::new())
+}
+
+fn resolve_redirect_hop(current_url: &str, raw_location: &str) -> Option<String> {
+    let trimmed = raw_location.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = Url::parse(current_url)
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+        .map(|u| u.to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    crate::util::is_safe_https_url(&resolved).then_some(resolved)
+}
+
 pub fn run_curl_with_auth_stdin(
     cmd: &mut Command,
     url: &str,
     cookie_header: Option<&str>,
-    _csrf_token: Option<&str>,
 ) -> std::io::Result<Output> {
-    let send_auth = is_tiktok_app_host(url);
-    let config_bytes = if send_auth {
-        build_curl_stdin_headers(cookie_header)
-    } else {
-        Vec::new()
-    };
+    let config_bytes = cookie_for_hop(url, cookie_header)
+        .map(|c| build_curl_stdin_headers(Some(c)))
+        .unwrap_or_default();
     if !config_bytes.is_empty() {
         cmd.args(["--config", "-"])
             .stdin(Stdio::piped())
@@ -2737,59 +2787,75 @@ pub fn curl_download_file(
     cookie_header: Option<&str>,
     target_path: &Path,
 ) -> Result<u64, String> {
-    if !is_safe_http_url(url) {
-        return Err("TikTok did not provide a valid HTTP(S) media URL.".to_string());
+    if !crate::util::is_safe_https_url(url) {
+        return Err("TikTok did not provide a valid HTTPS media URL.".to_string());
     }
     let curl = system_curl_bin();
-    let mut cmd = Command::new(&curl);
-    apply_no_window(&mut cmd);
-    cmd.args([
-        "--fail",
-        "--location",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-redirs",
-        "5",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "20",
-        "--max-time",
-        "300",
-        "--user-agent",
-    ])
-    .arg(ua)
-    .arg("--referer")
-    .arg(referer)
-    .args(["--header", "Accept: */*", "--output"])
-    .arg(target_path)
-    .arg(url);
-    let output = run_curl_with_auth_stdin(&mut cmd, url, cookie_header, None)
-        .map_err(|error| format!("Unable to start {curl}: {error}"))?;
-    if !output.status.success() {
-        let _ = fs::remove_file(target_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "{curl} exited with status {}: {}",
-            output.status,
-            stderr.trim()
-        ));
+    let mut current = url.to_string();
+    let mut active_cookie = cookie_header;
+    for _ in 0..6 {
+        active_cookie = cookie_for_hop(&current, active_cookie);
+        let mut cmd = Command::new(&curl);
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "--proto",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--retry",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--write-out",
+            "\n__TTNOW_META__:%{http_code}:%{redirect_url}",
+            "--user-agent",
+        ])
+        .arg(ua)
+        .arg("--referer")
+        .arg(referer)
+        .args(["--header", "Accept: */*", "--output"])
+        .arg(target_path)
+        .arg(&current);
+        let output = run_curl_with_auth_stdin(&mut cmd, &current, active_cookie)
+            .map_err(|error| format!("Unable to start {curl}: {error}"))?;
+        if !output.status.success() {
+            let _ = fs::remove_file(target_path);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "{curl} exited with status {}: {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        let (_, code, redir) = split_curl_write_out(&output.stdout);
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let _ = fs::remove_file(target_path);
+            let next = resolve_redirect_hop(&current, &redir)
+                .ok_or_else(|| "Blocked unsafe redirect while downloading media.".to_string())?;
+            active_cookie = cookie_for_hop(&next, active_cookie);
+            current = next;
+            continue;
+        }
+        if code >= 400 || code == 0 {
+            let _ = fs::remove_file(target_path);
+            return Err(format!("Media download returned HTTP {code}."));
+        }
+        let metadata = fs::metadata(target_path).map_err(|error| error.to_string())?;
+        if metadata.len() == 0 {
+            let _ = fs::remove_file(target_path);
+            return Err("The downloaded media file was empty.".to_string());
+        }
+        let head = read_file_head(target_path, 64).unwrap_or_default();
+        if looks_like_html_error(&head) {
+            let _ = fs::remove_file(target_path);
+            return Err("TikTok returned an HTML error page instead of media.".to_string());
+        }
+        return Ok(metadata.len());
     }
-    let metadata = fs::metadata(target_path).map_err(|error| error.to_string())?;
-    if metadata.len() == 0 {
-        let _ = fs::remove_file(target_path);
-        return Err("The downloaded media file was empty.".to_string());
-    }
-    let head = read_file_head(target_path, 64).unwrap_or_default();
-    if looks_like_html_error(&head) {
-        let _ = fs::remove_file(target_path);
-        return Err("TikTok returned an HTML error page instead of media.".to_string());
-    }
-    Ok(metadata.len())
+    let _ = fs::remove_file(target_path);
+    Err("Too many redirects while downloading media.".to_string())
 }
 
 pub fn run_curl_text(
@@ -2797,80 +2863,106 @@ pub fn run_curl_text(
     cookie_header: Option<&str>,
     referer: Option<&str>,
 ) -> Result<String, String> {
-    if !is_safe_http_url(url) {
-        return Err("Invalid TikTok URL.".to_string());
+    if !crate::util::is_safe_https_url(url) {
+        return Err("Invalid HTTPS TikTok URL.".to_string());
     }
     let curl = system_curl_bin();
-    let mut cmd = Command::new(&curl);
-    apply_no_window(&mut cmd);
-    cmd.args([
-        "--fail",
-        "--location",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-redirs",
-        "5",
-        "--silent",
-        "--show-error",
-        "--compressed",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "15",
-        "--user-agent",
-        DEFAULT_UA,
-        "--referer",
-        referer.unwrap_or("https://www.tiktok.com/"),
-        "--header",
-        "Accept-Language: en-US,en;q=0.9",
-        url,
-    ]);
-    let output = run_curl_with_auth_stdin(&mut cmd, url, cookie_header, None)
-        .map_err(|e| format!("Failed to invoke {curl}: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("HTTP error ({url}): {}", stderr.trim()));
+    let mut current = url.to_string();
+    let mut active_cookie = cookie_header;
+    for _ in 0..6 {
+        active_cookie = cookie_for_hop(&current, active_cookie);
+        let mut cmd = Command::new(&curl);
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "--proto",
+            "=https",
+            "--max-filesize",
+            "20971520",
+            "--silent",
+            "--show-error",
+            "--compressed",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "--write-out",
+            "\n__TTNOW_META__:%{http_code}:%{redirect_url}",
+            "--user-agent",
+            DEFAULT_UA,
+            "--referer",
+            referer.unwrap_or("https://www.tiktok.com/"),
+            "--header",
+            "Accept-Language: en-US,en;q=0.9",
+            &current,
+        ]);
+        let output = run_curl_with_auth_stdin(&mut cmd, &current, active_cookie)
+            .map_err(|e| format!("Failed to invoke {curl}: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("HTTP error ({current}): {}", stderr.trim()));
+        }
+        let (body, code, redir) = split_curl_write_out(&output.stdout);
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let next = resolve_redirect_hop(&current, &redir)
+                .ok_or_else(|| "Blocked unsafe redirect while inspecting TikTok.".to_string())?;
+            active_cookie = cookie_for_hop(&next, active_cookie);
+            current = next;
+            continue;
+        }
+        if code >= 400 || code == 0 {
+            return Err(format!("HTTP error {code} ({current})"));
+        }
+        return Ok(String::from_utf8_lossy(&body).into_owned());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Err("Too many redirects while inspecting TikTok.".to_string())
 }
 
 pub fn resolve_shortlink_url(url: &str, cookie_header: Option<&str>) -> Option<String> {
-    if !is_safe_http_url(url) || !is_tiktok_share_url(url) {
+    if !crate::util::is_safe_https_url(url) || !is_tiktok_share_url(url) {
         return None;
     }
     let curl = system_curl_bin();
-    let mut cmd = Command::new(&curl);
-    apply_no_window(&mut cmd);
-    cmd.args([
-        "--location",
-        "--proto",
-        "=http,https",
-        "--proto-redir",
-        "=http,https",
-        "--max-redirs",
-        "6",
-        "--silent",
-        "--show-error",
-        "--connect-timeout",
-        "8",
-        "--max-time",
-        "12",
-        "--user-agent",
-        DEFAULT_UA,
-        "--output",
-        if cfg!(windows) { "NUL" } else { "/dev/null" },
-        "--write-out",
-        "%{url_effective}",
-        url,
-    ]);
-    let output = run_curl_with_auth_stdin(&mut cmd, url, cookie_header, None).ok()?;
-    if !output.status.success() {
-        return None;
+    let mut current = url.to_string();
+    let mut active_cookie = cookie_header;
+    for _ in 0..6 {
+        active_cookie = cookie_for_hop(&current, active_cookie);
+        let mut cmd = Command::new(&curl);
+        apply_no_window(&mut cmd);
+        cmd.args([
+            "--proto",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "12",
+            "--write-out",
+            "\n__TTNOW_META__:%{http_code}:%{redirect_url}",
+            "--user-agent",
+            DEFAULT_UA,
+            "--output",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+            &current,
+        ]);
+        let output = run_curl_with_auth_stdin(&mut cmd, &current, active_cookie).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let (_, code, redir) = split_curl_write_out(&output.stdout);
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let next = resolve_redirect_hop(&current, &redir)?;
+            if !is_tiktok_share_url(&next) {
+                return None;
+            }
+            active_cookie = cookie_for_hop(&next, active_cookie);
+            current = next;
+            continue;
+        }
+        return (crate::util::is_safe_https_url(&current) && is_tiktok_share_url(&current))
+            .then_some(current);
     }
-    let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (is_safe_http_url(&resolved) && is_tiktok_share_url(&resolved)).then_some(resolved)
+    None
 }
 
 fn percent_encode_component(input: &str) -> String {
@@ -2889,7 +2981,6 @@ fn percent_encode_component(input: &str) -> String {
 pub fn inspect_via_http_cascade(
     url_or_id: &str,
     cookie_header: Option<&str>,
-    _csrf_token: Option<&str>,
 ) -> Result<InspectedPost, String> {
     let trimmed = url_or_id.trim();
     if trimmed.is_empty() {
@@ -2970,6 +3061,7 @@ pub fn inspect_via_http_cascade(
     Err("TikTok did not return playable media from HTTP endpoints.".to_string())
 }
 
+#[cfg(feature = "tauri-app")]
 async fn probe_post_via_tiktok_window(
     app: &AppHandle,
     probe_state: &DownloaderProbeState,
@@ -3013,7 +3105,42 @@ async fn probe_post_via_tiktok_window(
     None
 }
 
+/// Tauri-free post inspection reusing seed payload and HTTP cascade.
+pub fn inspect_post_core(
+    url: &str,
+    seed_payload_json: Option<&str>,
+    cookie_header: Option<&str>,
+) -> Result<InspectedPost, String> {
+    let clean_input = url.trim();
+    let video_id = video_id_from_url(clean_input);
+    let user_hint = username_from_url(clean_input);
+    let has_ffmpeg = ffmpeg_available();
+    let seed_post = seed_payload_json
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|seed| {
+            extract_post_from_json_text_with_user(
+                seed,
+                video_id.as_deref(),
+                user_hint.as_deref(),
+                has_ffmpeg,
+            )
+        });
+    if let Some(ref post) = seed_post {
+        if is_complete_inspected_post(post, video_id.as_deref()) {
+            return Ok(post.clone());
+        }
+    }
+    let http_res = inspect_via_http_cascade(clean_input, cookie_header);
+    match (http_res, seed_post) {
+        (Ok(http_post), Some(seed)) => Ok(pick_richer_inspected_post(http_post, seed)),
+        (Ok(http_post), None) => Ok(http_post),
+        (Err(_), Some(seed)) => Ok(seed),
+        (Err(err), None) => Err(err),
+    }
+}
+
 /// Inspect a TikTok post using page seed, Rust HTTP cascade, and live WebView probe fallback.
+#[cfg(feature = "tauri-app")]
 pub async fn inspect_tiktok_post_http(
     app: &AppHandle,
     probe_state: &DownloaderProbeState,
@@ -3047,7 +3174,7 @@ pub async fn inspect_tiktok_post_http(
     let cookie_header = tiktok_auth_cookies(app, main_window_label);
     let input_for_http = clean_input.clone();
     let mut http_handle = tokio::task::spawn_blocking(move || {
-        inspect_via_http_cascade(&input_for_http, cookie_header.as_deref(), None)
+        inspect_via_http_cascade(&input_for_http, cookie_header.as_deref())
     });
     let probe_fut = probe_post_via_tiktok_window(
         app,
@@ -3129,43 +3256,7 @@ pub fn unique_temp_media_path(tag: &str, ext: &str) -> PathBuf {
 }
 
 pub fn unique_temp_media_path_near(target: &Path, tag: &str, ext: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(env::temp_dir);
-    dir.join(format!(".ttnow-{tag}-{ts}-{seq}.{ext}"))
-}
-
-pub fn replace_file_atomically(temp_path: &Path, target_path: &Path) -> Result<(), String> {
-    if fs::rename(temp_path, target_path).is_ok() {
-        return Ok(());
-    }
-    let backup = unique_temp_media_path_near(target_path, "bak", "tmp");
-    let had_backup = target_path.exists() && fs::rename(target_path, &backup).is_ok();
-    let res = match fs::rename(temp_path, target_path) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => match fs::copy(temp_path, target_path) {
-            Ok(_) => Ok(()),
-            Err(copy_err) => Err(format!(
-                "Failed to replace destination file ({rename_err}; {copy_err})"
-            )),
-        },
-    };
-    let _ = fs::remove_file(temp_path);
-    if res.is_ok() {
-        if had_backup {
-            let _ = fs::remove_file(&backup);
-        }
-    } else if had_backup {
-        let _ = fs::rename(&backup, target_path);
-    }
-    res
+    unique_temp_path_near(target, tag, ext)
 }
 
 fn media_extension(media_type: &str) -> &'static str {
@@ -3193,6 +3284,7 @@ fn media_extension(media_type: &str) -> &'static str {
     }
 }
 
+#[cfg(feature = "tauri-app")]
 pub fn prepare_download_folder(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -3203,19 +3295,20 @@ pub fn prepare_download_folder(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(feature = "tauri-app")]
 pub fn open_downloads_folder(app: &AppHandle) -> Result<(), String> {
     let dir = prepare_download_folder(app)?;
     open::that(&dir).map_err(|e| e.to_string())
 }
 
-fn target_path_in_downloads(
-    app: &AppHandle,
+pub fn target_path_in_dir(
+    base_dir: &Path,
     ext: &str,
     subfolder: Option<&str>,
     file_stem: Option<&str>,
     allow_overwrite: bool,
 ) -> Result<PathBuf, String> {
-    let mut dir = prepare_download_folder(app)?;
+    let mut dir = base_dir.to_path_buf();
     if let Some(sub) = subfolder
         .map(sanitize_path_segment)
         .filter(|s| !s.is_empty())
@@ -3234,15 +3327,8 @@ fn target_path_in_downloads(
             format!("TikTok-Now-{ts}")
         });
     let clean_ext = ext.trim_start_matches('.');
-    let mut candidate = dir.join(format!("{stem}.{clean_ext}"));
-    if !allow_overwrite && candidate.exists() {
-        let mut n = 2u32;
-        while candidate.exists() && n < 1000 {
-            candidate = dir.join(format!("{stem}-{n}.{clean_ext}"));
-            n += 1;
-        }
-    }
-    Ok(candidate)
+    let candidate = dir.join(format!("{stem}.{clean_ext}"));
+    resolve_collision_path(&candidate, allow_overwrite)
 }
 
 fn validate_or_remove_video_input(path: &Path, allow_webm: bool) -> Result<(), String> {
@@ -3319,11 +3405,16 @@ fn fetch_media_to_path(
     ua: &str,
     cookie_header: Option<&str>,
     target_path: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(PathBuf, Option<String>), String> {
-    let clean_audio = audio_url.map(str::trim).filter(|s| is_safe_http_url(s));
+    check_cancelled(cancel)?;
+    if !is_tiktok_media_url(url) {
+        return Err("Refusing download from non-TikTok media host.".to_string());
+    }
+    let clean_audio = audio_url.map(str::trim).filter(|s| is_tiktok_media_url(s));
     let clean_fallback = fallback_audio_url
         .map(str::trim)
-        .filter(|s| is_safe_http_url(s));
+        .filter(|s| is_tiktok_media_url(s));
 
     if media_type.eq_ignore_ascii_case("gif") || target_ext.eq_ignore_ascii_case("gif") {
         let ffmpeg = find_ffmpeg_binary()
@@ -3332,6 +3423,10 @@ fn fetch_media_to_path(
         if url.contains(".m3u8") {
             download_hls_to_mp4_ffmpeg(&ffmpeg, url, &temp_v)?;
         } else if let Err(err) = curl_download_file(url, referer, ua, cookie_header, &temp_v) {
+            let _ = fs::remove_file(&temp_v);
+            return Err(err);
+        }
+        if let Err(err) = check_cancelled(cancel) {
             let _ = fs::remove_file(&temp_v);
             return Err(err);
         }
@@ -3347,15 +3442,27 @@ fn fetch_media_to_path(
         if url.contains(".m3u8") {
             let ff = ffmpeg
                 .ok_or_else(|| "FFmpeg is required to download HLS video streams.".to_string())?;
-            download_hls_to_mp4_ffmpeg(&ff, url, target_path)?;
+            let temp_hls = unique_temp_media_path("hls-raw", "mp4");
+            download_hls_to_mp4_ffmpeg(&ff, url, &temp_hls)?;
+            if let Err(err) = check_cancelled(cancel) {
+                let _ = fs::remove_file(&temp_hls);
+                return Err(err);
+            }
+            let warn = normalize_video_mp4(&ff, &temp_hls, None, target_path);
+            let _ = fs::remove_file(&temp_hls);
+            let warn = warn?;
             validate_or_remove_mp4(target_path)?;
-            return Ok((target_path.to_path_buf(), None));
+            return Ok((target_path.to_path_buf(), warn));
         }
         if let Some(a_url) = clean_audio {
             if let Some(ref ff) = ffmpeg {
                 let temp_v = unique_temp_media_path("video", "bin");
                 let temp_a = unique_temp_media_path("audio", "bin");
                 curl_download_file(url, referer, ua, cookie_header, &temp_v)?;
+                if let Err(err) = check_cancelled(cancel) {
+                    let _ = fs::remove_file(&temp_v);
+                    return Err(err);
+                }
                 validate_or_remove_video_input(&temp_v, true)?;
                 let audio_ok = curl_download_file(a_url, referer, ua, cookie_header, &temp_a);
                 let mux_ok = if audio_ok.is_ok() {
@@ -3409,6 +3516,10 @@ fn fetch_media_to_path(
                 let _ = fs::remove_file(&temp_v);
                 return Err(err);
             }
+            if let Err(err) = check_cancelled(cancel) {
+                let _ = fs::remove_file(&temp_v);
+                return Err(err);
+            }
             validate_or_remove_video_input(&temp_v, true)?;
             let mut temp_fb: Option<PathBuf> = None;
             let preprobed = if let Some(fb_url) = clean_fallback {
@@ -3441,6 +3552,7 @@ fn fetch_media_to_path(
             return Ok((target_path.to_path_buf(), warn));
         }
 
+        check_cancelled(cancel)?;
         curl_download_file(url, referer, ua, cookie_header, target_path)?;
         validate_or_remove_mp4(target_path)?;
         return Ok((target_path.to_path_buf(), None));
@@ -3452,13 +3564,18 @@ fn fetch_media_to_path(
             let _ = fs::remove_file(&temp_img);
             return Err(err);
         }
+        if let Err(err) = check_cancelled(cancel) {
+            let _ = fs::remove_file(&temp_img);
+            return Err(err);
+        }
         validate_or_remove_image(&temp_img)?;
-        let res = normalize_image_file(find_ffmpeg_binary().as_deref(), &temp_img, target_path);
+        let res = normalize_image_file(find_ffmpeg_binary().as_deref(), &temp_img, target_path, false);
         let _ = fs::remove_file(&temp_img);
         let final_path = res?;
         return Ok((final_path, None));
     }
 
+    check_cancelled(cancel)?;
     curl_download_file(url, referer, ua, cookie_header, target_path)?;
     Ok((target_path.to_path_buf(), None))
 }
@@ -3475,7 +3592,9 @@ fn fetch_media_with_fallbacks(
     ua: &str,
     cookie_header: Option<&str>,
     target_path: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(PathBuf, Option<String>), String> {
+    check_cancelled(cancel)?;
     let primary = fetch_media_to_path(
         primary_url,
         media_type,
@@ -3486,11 +3605,13 @@ fn fetch_media_with_fallbacks(
         ua,
         cookie_header,
         target_path,
+        cancel,
     );
-    if primary.is_ok() {
+    if primary.is_ok() || cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
         return primary;
     }
     for (alt_url, alt_audio) in fallback_candidates {
+        check_cancelled(cancel)?;
         let _ = fs::remove_file(target_path);
         let alt_fb_audio = alt_audio.as_deref().or(fallback_audio_url);
         if let Ok(outcome) = fetch_media_to_path(
@@ -3503,6 +3624,7 @@ fn fetch_media_with_fallbacks(
             ua,
             cookie_header,
             target_path,
+            cancel,
         ) {
             return Ok(outcome);
         }
@@ -3510,6 +3632,7 @@ fn fetch_media_with_fallbacks(
     primary
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_audio_only_to_path(
     video_url: Option<&str>,
     audio_url: Option<&str>,
@@ -3518,17 +3641,24 @@ fn fetch_audio_only_to_path(
     ua: &str,
     cookie_header: Option<&str>,
     target_path: &Path,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    check_cancelled(cancel)?;
     let ffmpeg = find_ffmpeg_binary()
         .ok_or_else(|| "FFmpeg is required to extract Audio Only (.m4a) files.".to_string())?;
 
     for candidate in [audio_url, music_url].into_iter().flatten() {
+        check_cancelled(cancel)?;
         let clean = candidate.trim();
-        if !is_safe_http_url(clean) {
+        if !is_tiktok_media_url(clean) {
             continue;
         }
         let temp_a = unique_temp_media_path("audio-src", "bin");
         if curl_download_file(clean, referer, ua, cookie_header, &temp_a).is_ok() {
+            if let Err(err) = check_cancelled(cancel) {
+                let _ = fs::remove_file(&temp_a);
+                return Err(err);
+            }
             let ext_res = extract_audio_aac_m4a_ffmpeg(&ffmpeg, &temp_a, target_path);
             let _ = fs::remove_file(&temp_a);
             if ext_res.is_ok() {
@@ -3540,7 +3670,7 @@ fn fetch_audio_only_to_path(
         }
     }
 
-    let Some(v_url) = video_url.map(str::trim).filter(|s| is_safe_http_url(s)) else {
+    let Some(v_url) = video_url.map(str::trim).filter(|s| is_tiktok_media_url(s)) else {
         return Err("No downloadable audio or video source found for .m4a extraction.".to_string());
     };
     let temp_v = unique_temp_media_path("audio-vid", "bin");
@@ -3548,6 +3678,10 @@ fn fetch_audio_only_to_path(
         download_hls_to_mp4_ffmpeg(&ffmpeg, v_url, &temp_v)?;
     } else {
         curl_download_file(v_url, referer, ua, cookie_header, &temp_v)?;
+    }
+    if let Err(err) = check_cancelled(cancel) {
+        let _ = fs::remove_file(&temp_v);
+        return Err(err);
     }
     validate_or_remove_video_input(&temp_v, true)?;
     let streams = probe_media_streams(&ffmpeg, &temp_v);
@@ -3563,144 +3697,82 @@ fn fetch_audio_only_to_path(
     Ok(())
 }
 
-/// Download a direct media URL (video, image, or gif) into `Downloads/TikTok-Now/` with byte validation.
-#[allow(clippy::too_many_arguments)]
-pub async fn download_media_url(
-    app: &AppHandle,
-    url: String,
-    media_type: String,
-    referer: Option<String>,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
-    cookie_header: Option<String>,
-    user_agent: Option<String>,
-    audio_url: Option<String>,
-) -> Result<String, String> {
-    if !is_safe_http_url(&url) {
-        return Err("TikTok did not provide a downloadable HTTP(S) media URL.".to_string());
-    }
-    let ext = media_extension(&media_type);
-    let target_path = target_path_in_downloads(
-        app,
-        ext,
-        subfolder.as_deref(),
-        file_stem.as_deref(),
-        false,
-    )?;
-    let clean_referer = referer
-        .filter(|value| is_safe_http_url(value))
-        .unwrap_or_else(|| "https://www.tiktok.com/".to_string());
-    let ua = user_agent
-        .map(|s| sanitize_header_value(&s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_UA.to_string());
-
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let (final_path, _) = fetch_media_to_path(
-            &url,
-            &media_type,
-            ext,
-            audio_url.as_deref(),
-            None,
-            &clean_referer,
-            &ua,
-            cookie_header.as_deref(),
-            &target_path,
-        )?;
-        Ok(final_path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-/// Save raw bytes (video/image/text/json) into `Downloads/TikTok-Now/` with atomic write and byte validation.
-pub async fn save_media_bytes(
-    app: &AppHandle,
-    data: Vec<u8>,
-    media_type: String,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
+/// Tauri-free atomic writer for media, text, and JSON outputs.
+pub fn save_media_bytes_core(
+    base_dir: &Path,
+    data: &[u8],
+    media_type: &str,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
 ) -> Result<String, String> {
     if data.is_empty() {
         return Err("TikTok returned an empty media response.".to_string());
     }
-    let ext = media_extension(&media_type);
-    let allow_overwrite =
-        subfolder.is_some() && matches!(ext, "txt" | "json");
-    let target_path = target_path_in_downloads(
-        app,
-        ext,
-        subfolder.as_deref(),
-        file_stem.as_deref(),
-        allow_overwrite,
-    )?;
+    let ext = media_extension(media_type);
+    let target_path = target_path_in_dir(base_dir, ext, subfolder, file_stem, false)?;
 
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        if media_type.eq_ignore_ascii_case("video") {
-            let ffmpeg = find_ffmpeg_binary();
-            if !is_valid_download_video_header(&data, ffmpeg.is_some()) {
-                return Err(
-                    "The downloaded video was only a media fragment or invalid stream, not a complete MP4."
-                        .to_string(),
-                );
-            }
-            let temp_path = unique_temp_media_path_near(&target_path, "vbytes", "bin");
-            if let Err(err) = fs::write(&temp_path, &data) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err.to_string());
-            }
-            let res = if let Some(ref ff) = ffmpeg {
-                normalize_video_mp4(ff, &temp_path, None, &target_path).map(|_| ())
-            } else {
-                replace_file_atomically(&temp_path, &target_path)
-            };
-            let _ = fs::remove_file(&temp_path);
-            res?;
-            validate_or_remove_mp4(&target_path)?;
-            return Ok(target_path.to_string_lossy().into_owned());
+    if media_type.eq_ignore_ascii_case("video") {
+        let ffmpeg = find_ffmpeg_binary();
+        if !is_valid_download_video_header(data, ffmpeg.is_some()) {
+            return Err(
+                "The downloaded video was only a media fragment or invalid stream, not a complete MP4."
+                    .to_string(),
+            );
         }
-        if media_type.eq_ignore_ascii_case("image") {
-            if !is_valid_image_header(&data) {
-                return Err(
-                    "TikTok returned a non-image response (expired link or HTML error page)."
-                        .to_string(),
-                );
-            }
-            let temp_path = unique_temp_media_path_near(&target_path, "ibytes", "tmp");
-            if let Err(err) = fs::write(&temp_path, &data) {
-                let _ = fs::remove_file(&temp_path);
-                return Err(err.to_string());
-            }
-            let res = normalize_image_file(find_ffmpeg_binary().as_deref(), &temp_path, &target_path);
-            let _ = fs::remove_file(&temp_path);
-            let final_path = res?;
-            return Ok(final_path.to_string_lossy().into_owned());
-        }
-        let temp_path = unique_temp_media_path_near(&target_path, "bytes", ext);
-        if let Err(err) = fs::write(&temp_path, &data) {
+        let temp_path = unique_temp_media_path_near(&target_path, "vbytes", "bin");
+        if let Err(err) = fs::write(&temp_path, data) {
             let _ = fs::remove_file(&temp_path);
             return Err(err.to_string());
         }
-        replace_file_atomically(&temp_path, &target_path)?;
-        Ok(target_path.to_string_lossy().into_owned())
-    })
-    .await
-    .map_err(|error| error.to_string())?
+        let res = if let Some(ref ff) = ffmpeg {
+            normalize_video_mp4(ff, &temp_path, None, &target_path).map(|_| ())
+        } else {
+            replace_file_atomically(&temp_path, &target_path)
+        };
+        let _ = fs::remove_file(&temp_path);
+        res?;
+        validate_or_remove_mp4(&target_path)?;
+        return Ok(target_path.to_string_lossy().into_owned());
+    }
+    if media_type.eq_ignore_ascii_case("image") {
+        if !is_valid_image_header(data) {
+            return Err(
+                "TikTok returned a non-image response (expired link or HTML error page)."
+                    .to_string(),
+            );
+        }
+        let temp_path = unique_temp_media_path_near(&target_path, "ibytes", "tmp");
+        if let Err(err) = fs::write(&temp_path, data) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(err.to_string());
+        }
+        let res = normalize_image_file(find_ffmpeg_binary().as_deref(), &temp_path, &target_path, false);
+        let _ = fs::remove_file(&temp_path);
+        let final_path = res?;
+        return Ok(final_path.to_string_lossy().into_owned());
+    }
+    let temp_path = unique_temp_media_path_near(&target_path, "bytes", ext);
+    if let Err(err) = fs::write(&temp_path, data) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.to_string());
+    }
+    replace_file_atomically(&temp_path, &target_path)?;
+    Ok(target_path.to_string_lossy().into_owned())
 }
 
-/// Save a formatted `caption.txt` / `post.txt` document for an inspected post.
-pub async fn save_caption_file(
-    app: &AppHandle,
-    post: InspectedPost,
-    custom_caption: Option<String>,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
+/// Save a formatted `caption.txt` / post document into `base_dir`.
+pub fn save_caption_file_core(
+    base_dir: &Path,
+    post: &InspectedPost,
+    custom_caption: Option<&str>,
+    subfolder: Option<&str>,
+    file_stem: Option<&str>,
 ) -> Result<String, String> {
-    let mut final_post = post;
+    let mut final_post = post.clone();
     if let Some(cap) = custom_caption {
-        final_post.caption = cap;
+        final_post.caption = cap.to_string();
     }
-    let stem = file_stem.unwrap_or_else(|| {
+    let stem = file_stem.map(str::to_string).unwrap_or_else(|| {
         build_source_filename_stem(
             &final_post.username,
             &final_post.created_at,
@@ -3708,34 +3780,56 @@ pub async fn save_caption_file(
         )
     });
     let doc = format_caption_document(&final_post);
-    save_media_bytes(
-        app,
-        doc.into_bytes(),
-        "text".to_string(),
-        subfolder,
-        Some(stem),
-    )
-    .await
+    save_media_bytes_core(base_dir, doc.as_bytes(), "text", subfolder, Some(&stem))
 }
 
-/// Execute a user selection from the Downloader window (`single`, `audio`, `gif`, `caption`/`text`, or `bundle`).
-#[allow(clippy::too_many_arguments)]
-pub async fn download_post_selection(
+/// Tauri-free caption writer wrapper for Tauri IPC.
+#[cfg(feature = "tauri-app")]
+pub async fn save_caption_file(
     app: &AppHandle,
+    post: InspectedPost,
+    custom_caption: Option<String>,
+    subfolder: Option<String>,
+    file_stem: Option<String>,
+) -> Result<String, String> {
+    let base_dir = prepare_download_folder(app)?;
+    tokio::task::spawn_blocking(move || {
+        save_caption_file_core(
+            &base_dir,
+            &post,
+            custom_caption.as_deref(),
+            subfolder.as_deref(),
+            file_stem.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Shared Tauri-free downloader entry point used by both Tauri and `tiktok-now-backend`.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_post_selection_core(
+    base_dir: &Path,
     post: InspectedPost,
     item_index: usize,
     format_id: Option<String>,
     mode: String,
     custom_caption: Option<String>,
     cookie_header: Option<String>,
-    downloader_window_label: Option<&str>,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: Option<Arc<dyn Fn(usize, usize) + Send + Sync>>,
 ) -> Result<DownloadOutcome, String> {
     let mut final_post = post;
     if let Some(cap) = custom_caption {
         final_post.caption = cap;
     }
     if mode.eq_ignore_ascii_case("caption") || mode.eq_ignore_ascii_case("text") {
-        let cap_path = save_caption_file(app, final_post, None, None, None).await?;
+        let dir = base_dir.to_path_buf();
+        let cap_path = tokio::task::spawn_blocking(move || {
+            save_caption_file_core(&dir, &final_post, None, None, None)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         return Ok(DownloadOutcome {
             saved_paths: Vec::new(),
             caption_path: Some(cap_path),
@@ -3749,7 +3843,7 @@ pub async fn download_post_selection(
         return Err("No downloadable video or image items found for this post.".to_string());
     }
 
-    let referer = if is_safe_http_url(&final_post.post_url) {
+    let referer = if crate::util::is_safe_https_url(&final_post.post_url) {
         final_post.post_url.clone()
     } else {
         "https://www.tiktok.com/".to_string()
@@ -3784,10 +3878,10 @@ pub async fn download_post_selection(
             &final_post.video_id,
         );
         let stem = match item_opt {
-            Some(it) => item_slide_stem(&base_stem, it.index, final_post.items.len()),
+            Some(item) => item_slide_stem(&base_stem, item.index, final_post.items.len()),
             None => base_stem,
         };
-        let target_path = target_path_in_downloads(app, "m4a", None, Some(&stem), false)?;
+        let target_path = target_path_in_dir(base_dir, "m4a", None, Some(&stem), false)?;
         let target_str = target_path.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
             fetch_audio_only_to_path(
@@ -3798,6 +3892,7 @@ pub async fn download_post_selection(
                 &ua,
                 cookie_header.as_deref(),
                 &target_path,
+                cancel.as_deref(),
             )
         })
         .await
@@ -3809,56 +3904,6 @@ pub async fn download_post_selection(
             metadata_path: None,
             subfolder: None,
             warning: None,
-        });
-    }
-
-    if mode.eq_ignore_ascii_case("gif") {
-        let item = final_post
-            .items
-            .get(item_index)
-            .or_else(|| final_post.items.first())
-            .ok_or_else(|| "Selected media item not found.".to_string())?;
-        if item.kind != "video" && item.kind != "gif" {
-            return Err("Animated GIF export is only available for video items.".to_string());
-        }
-        let chosen = format_id
-            .as_deref()
-            .and_then(|id| item.formats.iter().find(|f| f.id == id))
-            .or_else(|| item.formats.iter().find(|f| f.ext != "gif"))
-            .or_else(|| item.formats.first())
-            .ok_or_else(|| "No downloadable video format available for GIF export.".to_string())?;
-        let base_stem = build_source_filename_stem(
-            &final_post.username,
-            &final_post.created_at,
-            &final_post.video_id,
-        );
-        let stem = item_slide_stem(&base_stem, item.index, final_post.items.len());
-        let target_path = target_path_in_downloads(app, "gif", None, Some(&stem), false)?;
-        let video_url = chosen.video_url.clone();
-        let fallback_candidates = collect_item_fallback_candidates(item, &video_url);
-        let (final_path, warning) = tokio::task::spawn_blocking(move || {
-            fetch_media_with_fallbacks(
-                &video_url,
-                &fallback_candidates,
-                "gif",
-                "gif",
-                None,
-                None,
-                &referer,
-                &ua,
-                cookie_header.as_deref(),
-                &target_path,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-
-        return Ok(DownloadOutcome {
-            saved_paths: vec![final_path.to_string_lossy().into_owned()],
-            caption_path: None,
-            metadata_path: None,
-            subfolder: None,
-            warning,
         });
     }
 
@@ -3892,7 +3937,7 @@ pub async fn download_post_selection(
         } else {
             &chosen.ext
         };
-        let target_path = target_path_in_downloads(app, target_ext, None, Some(&stem), false)?;
+        let target_path = target_path_in_dir(base_dir, target_ext, None, Some(&stem), false)?;
         let video_url = chosen.video_url.clone();
         let audio_url = chosen.audio_url.clone();
         let fallback_audio = select_fallback_audio(
@@ -3914,6 +3959,7 @@ pub async fn download_post_selection(
                 &ua,
                 cookie_header.as_deref(),
                 &target_path,
+                cancel.as_deref(),
             )
         })
         .await
@@ -3928,28 +3974,15 @@ pub async fn download_post_selection(
         });
     }
 
-    // Full post bundle mode: Downloads/TikTok-Now/<stem>/ with media + caption.txt + metadata.json.
+    // Full post bundle mode: resolve paths lazily once folder creation is warranted.
     let post_stem = build_source_filename_stem(
         &final_post.username,
         &final_post.created_at,
         &final_post.video_id,
     );
     let subfolder = post_stem.clone();
-    type BundleItemResult = (usize, Result<(PathBuf, Option<String>), String>);
     let item_count = final_post.items.len();
-    let mut indexed_results: Vec<BundleItemResult> = Vec::with_capacity(item_count);
-    let mut join_set = tokio::task::JoinSet::new();
-    let emit_progress = |completed: usize| {
-        if let Some(label) = downloader_window_label {
-            if let Some(dl_win) = app.get_webview_window(label) {
-                let _ = dl_win.emit(
-                    "downloader-progress",
-                    serde_json::json!({ "completed": completed, "total": item_count }),
-                );
-            }
-        }
-    };
-
+    let mut planned = Vec::with_capacity(item_count);
     for (idx, item) in final_post.items.iter().enumerate() {
         let chosen = if idx == item_index {
             format_id
@@ -3957,7 +3990,10 @@ pub async fn download_post_selection(
                 .and_then(|id| item.formats.iter().find(|f| f.id == id))
                 .or_else(|| item.formats.first())
         } else {
-            item.formats.iter().find(|f| f.ext != "gif").or_else(|| item.formats.first())
+            item.formats
+                .iter()
+                .find(|f| f.ext != "gif")
+                .or_else(|| item.formats.first())
         };
         let Some(fmt) = chosen else {
             continue;
@@ -3969,14 +4005,37 @@ pub async fn download_post_selection(
             item.kind.clone()
         };
         let target_ext = if effective_kind == "gif" {
-            "gif"
+            "gif".to_string()
         } else if effective_kind == "video" {
-            "mp4"
+            "mp4".to_string()
         } else {
-            &fmt.ext
+            fmt.ext.clone()
         };
         let target_path =
-            target_path_in_downloads(app, target_ext, Some(&subfolder), Some(&stem), false)?;
+            target_path_in_dir(base_dir, &target_ext, Some(&subfolder), Some(&stem), false)?;
+        planned.push((idx, item, fmt, effective_kind, target_ext, target_path));
+    }
+
+    type BundleItemResult = (usize, Result<(PathBuf, Option<String>), String>);
+    let planned_total = planned.len();
+    let mut indexed_results: Vec<BundleItemResult> = Vec::with_capacity(planned_total);
+    let mut join_set = tokio::task::JoinSet::new();
+    let emit_progress = |completed: usize| {
+        if let Some(ref cb) = on_progress {
+            cb(completed, planned_total);
+        }
+    };
+
+    for (idx, item, fmt, effective_kind, ext_owned, target_path) in planned {
+        if let Err(err) = check_cancelled(cancel.as_deref()) {
+            join_set.abort_all();
+            if let Ok(entries) = fs::read_dir(base_dir.join(&subfolder)) {
+                if entries.count() == 0 {
+                    let _ = fs::remove_dir(base_dir.join(&subfolder));
+                }
+            }
+            return Err(err);
+        }
         let v_url = fmt.video_url.clone();
         let a_url = fmt.audio_url.clone();
         let fb_audio = select_fallback_audio(
@@ -3985,10 +4044,10 @@ pub async fn download_post_selection(
             final_post.music_url.as_deref(),
         );
         let fallback_candidates = collect_item_fallback_candidates(item, &v_url);
-        let ext_owned = target_ext.to_string();
         let ref_clone = referer.clone();
         let ua_clone = ua.clone();
         let cookie_clone = cookie_header.clone();
+        let cancel_clone = cancel.clone();
 
         while join_set.len() >= 6 {
             if let Some(joined) = join_set.join_next().await {
@@ -4009,6 +4068,7 @@ pub async fn download_post_selection(
                 &ua_clone,
                 cookie_clone.as_deref(),
                 &target_path,
+                cancel_clone.as_deref(),
             );
             (idx, res)
         });
@@ -4018,6 +4078,8 @@ pub async fn download_post_selection(
         indexed_results.push(joined.map_err(|e| e.to_string())?);
         emit_progress(indexed_results.len());
     }
+
+    check_cancelled(cancel.as_deref())?;
 
     indexed_results.sort_by_key(|(idx, _)| *idx);
     let mut saved_paths = Vec::new();
@@ -4049,32 +4111,41 @@ pub async fn download_post_selection(
         });
     }
 
-    let caption_path = save_caption_file(
-        app,
-        final_post.clone(),
-        None,
-        Some(subfolder.clone()),
-        Some("caption".to_string()),
-    )
-    .await
-    .ok();
-
-    let metadata_path = match build_metadata_json(&final_post) {
-        Ok(meta_json) => save_media_bytes(
-            app,
-            meta_json.into_bytes(),
-            "json".to_string(),
-            Some(subfolder.clone()),
-            Some("metadata".to_string()),
-        )
-        .await
-        .ok(),
-        Err(_) => None,
-    };
-
-    if saved_paths.is_empty() && caption_path.is_none() {
+    if saved_paths.is_empty() {
+        let bundle_dir = base_dir.join(&subfolder);
+        if fs::read_dir(&bundle_dir).is_ok_and(|mut d| d.next().is_none()) {
+            let _ = fs::remove_dir(&bundle_dir);
+        }
         return Err(first_warning.unwrap_or_else(|| "Post download failed.".to_string()));
     }
+
+    let dir_cap = base_dir.to_path_buf();
+    let post_cap = final_post.clone();
+    let sub_cap = subfolder.clone();
+    let caption_path = tokio::task::spawn_blocking(move || {
+        save_caption_file_core(&dir_cap, &post_cap, None, Some(&sub_cap), Some("caption"))
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok());
+
+    let dir_meta = base_dir.to_path_buf();
+    let sub_meta = subfolder.clone();
+    let metadata_path = match build_metadata_json(&final_post) {
+        Ok(meta_json) => tokio::task::spawn_blocking(move || {
+            save_media_bytes_core(
+                &dir_meta,
+                meta_json.as_bytes(),
+                "json",
+                Some(&sub_meta),
+                Some("metadata"),
+            )
+        })
+        .await
+        .ok()
+        .and_then(|r| r.ok()),
+        Err(_) => None,
+    };
 
     Ok(DownloadOutcome {
         saved_paths,
@@ -4083,6 +4154,58 @@ pub async fn download_post_selection(
         subfolder: Some(subfolder),
         warning: first_warning,
     })
+}
+
+/// Execute a user selection from the Tauri Downloader window.
+#[cfg(feature = "tauri-app")]
+#[allow(clippy::too_many_arguments)]
+pub async fn download_post_selection(
+    app: &AppHandle,
+    cancel_state: &DownloadCancelState,
+    post: InspectedPost,
+    item_index: usize,
+    format_id: Option<String>,
+    mode: String,
+    custom_caption: Option<String>,
+    cookie_header: Option<String>,
+    job_id: Option<String>,
+    downloader_window_label: Option<&str>,
+) -> Result<DownloadOutcome, String> {
+    let base_dir = prepare_download_folder(app)?;
+    let job_key = job_id.clone().unwrap_or_else(|| "default".to_string());
+    let cancel_flag = cancel_state.begin_job(&job_key);
+    let progress_cb: Option<Arc<dyn Fn(usize, usize) + Send + Sync>> =
+        downloader_window_label.map(|label| {
+            let app_clone = app.clone();
+            let label_owned = label.to_string();
+            let jid = job_id.clone();
+            Arc::new(move |completed: usize, total: usize| {
+                if let Some(dl_win) = app_clone.get_webview_window(&label_owned) {
+                    let _ = dl_win.emit(
+                        "downloader-progress",
+                        serde_json::json!({
+                            "jobId": jid,
+                            "completed": completed,
+                            "total": total
+                        }),
+                    );
+                }
+            }) as Arc<dyn Fn(usize, usize) + Send + Sync>
+        });
+    let res = download_post_selection_core(
+        &base_dir,
+        post,
+        item_index,
+        format_id,
+        mode,
+        custom_caption,
+        cookie_header,
+        Some(cancel_flag),
+        progress_cb,
+    )
+    .await;
+    cancel_state.finish_job(&job_key);
+    res
 }
 
 #[cfg(test)]
@@ -4537,5 +4660,109 @@ mod tests {
         for p in [vid_only, aud_only, muxed_out] {
             let _ = fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn enforces_https_cookies_rejects_wildcard_cdn_and_collision_safe_image_norm() {
+        assert!(!is_tiktok_app_host("http://www.tiktok.com/@u/video/1"));
+        assert!(is_tiktok_app_host("https://www.tiktok.com/@u/video/1"));
+        assert!(!is_tiktok_media_url("https://tiktokcdn-evil.com/video.mp4"));
+        assert!(is_tiktok_media_url("https://v16-webapp-prime.tiktok.com/video.mp4"));
+        assert!(!is_tiktok_shortlink("http://evil.com/@u/video/1"));
+        assert!(!is_tiktok_shortlink("https://user:pass@vm.tiktok.com/ZM123/"));
+        assert!(is_tiktok_shortlink("https://vm.tiktok.com/ZM123/"));
+        assert!(video_codec_rank("vp09") > video_codec_rank(""));
+        assert!(find_script_inner_by_id(
+            r#"<div id="__UNIVERSAL_DATA_FOR_REHYDRATION__">bad</div><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"ok":true}</script>"#,
+            "__UNIVERSAL_DATA_FOR_REHYDRATION__"
+        ) == Some(r#"{"ok":true}"#));
+        assert!(node_is_tiktok_item(&serde_json::json!({
+            "aweme_id": 7123456789012345678u64,
+            "video": {}
+        })));
+
+        let bare_dom = InspectedPost {
+            video_id: "123456789".to_string(),
+            username: "alice".to_string(),
+            display_name: "alice".to_string(),
+            post_url: "https://www.tiktok.com/@alice/video/123456789".to_string(),
+            created_at: String::new(),
+            caption: String::new(),
+            music_title: None,
+            music_author: None,
+            music_url: None,
+            ffmpeg_available: true,
+            items: vec![MediaItem {
+                index: 0,
+                kind: "video".to_string(),
+                thumbnail_url: None,
+                formats: vec![MediaFormat {
+                    id: "dom-0".to_string(),
+                    label: "Video".to_string(),
+                    width: 0,
+                    height: 0,
+                    bandwidth: 0,
+                    codecs: String::new(),
+                    ext: "mp4".to_string(),
+                    requires_mux: false,
+                    video_url: "https://v16.tiktokcdn.com/v.mp4".to_string(),
+                    audio_url: None,
+                    fallback_urls: Vec::new(),
+                }],
+            }],
+        };
+        assert!(!is_complete_inspected_post(&bare_dom, Some("123456789")));
+
+        // Verify extension swap (.webp -> .jpg) never overwrites an existing .jpg.
+        let dir = env::temp_dir().join(format!("ttnow-imgcol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("input.tmp");
+        let existing_jpg = dir.join("post.jpg");
+        fs::write(&existing_jpg, b"existing").unwrap();
+        // Minimal JPEG header bytes.
+        fs::write(&src, [0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 1]).unwrap();
+        let saved = normalize_image_file(None, &src, &dir.join("post.webp"), false).unwrap();
+        assert_ne!(saved, existing_jpg);
+        assert_eq!(fs::read(&existing_jpg).unwrap(), b"existing");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirects_drop_cookies_off_domain_and_cancel_state_aborts_jobs() {
+        assert_eq!(
+            cookie_for_hop("https://www.tiktok.com/@a/video/1", Some("sid=1")),
+            Some("sid=1")
+        );
+        assert_eq!(
+            cookie_for_hop("https://v16.tiktokcdn.com/clip.mp4", Some("sid=1")),
+            None
+        );
+        assert_eq!(
+            cookie_for_hop("https://evil.example/bounce", Some("sid=1")),
+            None
+        );
+        let (body, code, redir) = split_curl_write_out(
+            b"hello\n__TTNOW_META__:302:https://v16.tiktokcdn.com/video.mp4",
+        );
+        assert_eq!(body, b"hello");
+        assert_eq!(code, 302);
+        assert_eq!(redir, "https://v16.tiktokcdn.com/video.mp4");
+        assert_eq!(
+            resolve_redirect_hop("https://www.tiktok.com/t/abc", "/@u/video/1"),
+            Some("https://www.tiktok.com/@u/video/1".to_string())
+        );
+        assert_eq!(
+            resolve_redirect_hop("https://www.tiktok.com/t/abc", "http://evil.example/x"),
+            None
+        );
+
+        let reg = DownloadCancelState::default();
+        let flag = reg.begin_job("job-1");
+        assert!(check_cancelled(Some(&flag)).is_ok());
+        assert!(reg.cancel_job("job-1"));
+        assert!(check_cancelled(Some(&flag)).is_err());
+        reg.finish_job("job-1");
+        assert!(!reg.cancel_job("job-1"));
     }
 }

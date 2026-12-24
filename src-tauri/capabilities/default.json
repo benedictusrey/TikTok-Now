@@ -5,7 +5,6 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "allow-open-external-url",
-    "allow-jump-to-external"
+    "allow-open-external-url"
   ]
 }

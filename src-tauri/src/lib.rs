@@ -1,32 +1,48 @@
-#[cfg(windows)]
+pub mod commands;
+pub mod downloader;
+pub mod geometry;
+pub mod memory;
+pub mod settings;
+pub mod updater;
+pub mod util;
+pub mod zoom;
+
+#[cfg(all(windows, feature = "tauri-app"))]
 mod audio;
-mod commands;
-mod downloader;
-mod error;
-mod geometry;
+#[cfg(feature = "tauri-app")]
 mod tray;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "tauri-app"))]
 mod webview_sleep;
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
-};
-#[cfg(windows)]
-use std::sync::atomic::AtomicU32;
+#[cfg(feature = "tauri-app")]
+pub use desktop::run;
+#[cfg(feature = "tauri-app")]
+pub(crate) use desktop::{open_downloader_window_internal, wake_watchdog};
+#[cfg(all(target_os = "linux", feature = "tauri-app"))]
+pub use desktop::configure_linux_runtime_env;
 
-use tauri::{
-    webview::NewWindowResponse, window::Color, AppHandle, Manager, Url, WebviewUrl,
-    WebviewWindowBuilder,
-};
+#[cfg(feature = "tauri-app")]
+mod desktop {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    };
+    #[cfg(windows)]
+    use std::sync::atomic::AtomicU32;
 
-use geometry::{
-    fit_window_to_work_area, fit_window_to_work_area_on_monitor, DEFAULT_INNER_SIZE,
-    DOWNLOADER_MIN_HEIGHT, DOWNLOADER_MIN_WIDTH, DOWNLOADER_WINDOW_HEIGHT,
-    DOWNLOADER_WINDOW_WIDTH, MIN_INNER_SIZE,
-};
+    use tauri::{
+        webview::NewWindowResponse, window::Color, AppHandle, Manager, Url, WebviewUrl,
+        WebviewWindowBuilder,
+    };
+
+    use geometry::{
+        fit_window_to_work_area, fit_window_to_work_area_on_monitor, DEFAULT_INNER_SIZE,
+        DOWNLOADER_MIN_HEIGHT, DOWNLOADER_MIN_WIDTH, DOWNLOADER_WINDOW_HEIGHT,
+        DOWNLOADER_WINDOW_WIDTH, MIN_INNER_SIZE,
+    };
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const DOWNLOADER_WINDOW_LABEL: &str = "downloader";
@@ -212,10 +228,8 @@ fn x11_supports_dri3() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-static LINUX_DMABUF_REASON: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-
 /// Configure Linux graphics and GStreamer environment fallbacks before GTK/WebKitGTK starts.
+#[cfg(target_os = "linux")]
 pub fn configure_linux_runtime_env() {
     if should_default_x11_backend(
         std::env::var_os("GDK_BACKEND").as_deref(),
@@ -228,9 +242,7 @@ pub fn configure_linux_runtime_env() {
     #[cfg(target_os = "linux")]
     {
         let dmabuf_override = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER");
-        let reason = if dmabuf_override.is_some() {
-            "user-override"
-        } else {
+        if dmabuf_override.is_none() {
             let is_wsl = is_wsl_runtime();
             let is_nvidia = is_nvidia_gpu();
             let has_render_node = has_drm_render_node_in_dir(Path::new("/dev/dri"));
@@ -240,21 +252,19 @@ pub fn configure_linux_runtime_env() {
             } else {
                 false
             };
-            if let Some(disable_reason) = dmabuf_disable_reason(
+            if dmabuf_disable_reason(
                 dmabuf_override.as_deref(),
                 is_wsl,
                 is_nvidia,
                 has_render_node,
                 using_x11,
                 x11_has_dri3,
-            ) {
+            )
+            .is_some()
+            {
                 std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-                disable_reason
-            } else {
-                "enabled"
             }
-        };
-        let _ = LINUX_DMABUF_REASON.set(reason);
+        }
     }
 
     let dmabuf_disabled = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER")
@@ -410,8 +420,11 @@ fn parse_css_color_to_native(value: &str) -> Option<Color> {
             return Some(Color(nums[0], nums[1], nums[2], 255));
         }
     }
-    if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == ',') {
-        let parts: Vec<u8> = v.split(',').filter_map(|s| s.parse::<u8>().ok()).collect();
+    if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_ascii_whitespace()) {
+        let parts: Vec<u8> = v
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u8>().ok())
+            .collect();
         if parts.len() == 3 {
             return Some(Color(parts[0], parts[1], parts[2], 255));
         }
@@ -447,10 +460,13 @@ fn is_allowed_in_page_navigation(url: &Url) -> bool {
     if matches!(url.scheme(), "about" | "blob" | "data") {
         return true;
     }
-    if url.scheme() != "http" && url.scheme() != "https" {
+    if url.scheme() == "tauri" && url.host_str() == Some("localhost") {
         return true;
     }
-    if url.host_str().map(is_local_host).unwrap_or(false) || is_tiktok_host(url) {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return false;
+    }
+    if url.host_str() == Some("tauri.localhost") || is_tiktok_host(url) {
         return true;
     }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
@@ -469,17 +485,70 @@ fn is_allowed_in_page_navigation(url: &Url) -> bool {
         || host.ends_with(".funcaptcha.com")
 }
 
+fn is_oauth_provider_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "accounts.google.com"
+            | "appleid.apple.com"
+            | "www.facebook.com"
+            | "m.facebook.com"
+            | "facebook.com"
+            | "api.twitter.com"
+            | "twitter.com"
+            | "x.com"
+            | "api.x.com"
+            | "login.microsoftonline.com"
+            | "login.live.com"
+            | "account.live.com"
+    )
+}
+
+fn is_tiktok_login_path(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    p == "/login"
+        || p.starts_with("/login/")
+        || p.starts_with("/passport/")
+        || p.starts_with("/auth/")
+        || p.starts_with("/sso/")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TitleSignal {
+    Background(String),
+    LoggedIn(Option<String>),
+    Other,
+}
+
+fn parse_title_signal(page_title: &str) -> TitleSignal {
+    if let Some(rgb) = page_title.strip_prefix("TTNOWBG:") {
+        return TitleSignal::Background(rgb.to_string());
+    }
+    if page_title == "TIKTOKNOW_LOGGED_IN" {
+        return TitleSignal::LoggedIn(None);
+    }
+    if let Some(raw_user) = page_title.strip_prefix("TIKTOKNOW:") {
+        let user = raw_user.trim();
+        let is_pure_numeric = !user.is_empty() && user.chars().all(|c| c.is_ascii_digit());
+        let handle = (!user.is_empty() && !is_pure_numeric).then(|| user.to_string());
+        return TitleSignal::LoggedIn(handle);
+    }
+    TitleSignal::Other
+}
+
 #[cfg(not(target_os = "linux"))]
 fn watch_main_window(w: tauri::WebviewWindow) {
     let _guard = WatchdogGuard;
 
-    #[cfg(windows)]
-    let mut _audio_keepalive = audio::register_app_sessions();
-    #[cfg(windows)]
-    let mut last_endpoints = audio::active_render_endpoint_ids();
-
     let state_hidden = || is_window_hidden_state(w.is_minimized().ok(), w.is_visible().ok());
     let mut last_hidden = state_hidden();
+    #[cfg(windows)]
+    let mut _audio_keepalive =
+        audio::register_app_sessions_with_mute(last_hidden || audio::is_user_muted());
+    #[cfg(windows)]
+    let mut last_endpoints = audio::active_render_endpoint_ids();
+    #[cfg(windows)]
+    let mut endpoint_tick = 0u32;
     #[cfg(windows)]
     let mut last_foreground = !last_hidden && w.is_focused().unwrap_or(false);
     #[cfg(windows)]
@@ -513,10 +582,14 @@ fn watch_main_window(w: tauri::WebviewWindow) {
         #[cfg(windows)]
         {
             let in_foreground = !hidden && w.is_focused().unwrap_or(false);
-            let endpoints = audio::active_render_endpoint_ids();
-            if endpoints != last_endpoints {
-                _audio_keepalive = audio::register_app_sessions_with_mute(hidden);
-                last_endpoints = endpoints;
+            endpoint_tick = endpoint_tick.wrapping_add(1);
+            if endpoint_tick.is_multiple_of(5) {
+                let endpoints = audio::active_render_endpoint_ids();
+                if endpoints != last_endpoints {
+                    _audio_keepalive =
+                        audio::register_app_sessions_with_mute(hidden || audio::is_user_muted());
+                    last_endpoints = endpoints;
+                }
             }
             let interval = if hidden {
                 HIDDEN_POLL
@@ -536,10 +609,8 @@ fn watch_main_window(w: tauri::WebviewWindow) {
                 audio::sync(mode);
                 audio_synced = Some((hidden, std::time::Instant::now()));
             }
-            if in_foreground && audio::ensure_foreground_audio_ready() {
-                diag!("[TikTok-Now] Watchdog: foreground audio session unmuted");
-            }
             if in_foreground && !last_foreground {
+                let _ = audio::ensure_foreground_audio_ready();
                 let _ = w.eval(
                     "if (window.__tiktoknowEnsureForegroundAudio) window.__tiktoknowEnsureForegroundAudio();",
                 );
@@ -589,14 +660,28 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
         return Ok(());
     }
 
+    let saved_settings = match app.path().app_data_dir() {
+        Ok(dir) => {
+            let loaded = settings::load_settings(&dir);
+            let saved_zoom = zoom::load_saved_zoom(&dir);
+            app.state::<zoom::ZoomState>()
+                .set(MAIN_WINDOW_LABEL, saved_zoom);
+            app.state::<settings::SettingsState>().set(loaded)
+        }
+        Err(_) => app.state::<settings::SettingsState>().get(),
+    };
+    #[cfg(windows)]
+    audio::set_user_muted(saved_settings.mute_app_audio);
+
     let username_cache: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let cache_for_title = username_cache.clone();
     let last_applied_title: Arc<Mutex<String>> = Arc::new(Mutex::new(String::from("TikTok-Now")));
     let title_guard = last_applied_title.clone();
+    let last_title_probe: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
 
     let app_handle = app.clone();
-    let nav_app = app.clone();
     let new_win_app = app.clone();
+    let load_app = app.clone();
 
     // On Linux/Wayland, creating a hidden GTK window and calling `.show()` later
     // can freeze input/decorations; show immediately unless `--minimized`.
@@ -610,11 +695,35 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
     .title("TikTok-Now")
     .inner_size(DEFAULT_INNER_SIZE.0, DEFAULT_INNER_SIZE.1)
     .min_inner_size(MIN_INNER_SIZE.0, MIN_INNER_SIZE.1)
-    .shadow(false)
+    .decorations(!saved_settings.borderless_titlebar)
+    .shadow(!saved_settings.borderless_titlebar)
+    .zoom_hotkeys_enabled(false)
     .center()
     .visible(!start_minimized || start_visible_now)
     .background_color(Color(13, 14, 21, 255))
     .additional_browser_args(DEFAULT_WEBVIEW_BROWSER_ARGS)
+    .on_page_load(move |win, payload| {
+        if payload.event() != tauri::webview::PageLoadEvent::Finished {
+            return;
+        }
+        let url = payload.url();
+        if !matches!(url.scheme(), "http" | "https") || !is_tiktok_host(url) {
+            return;
+        }
+        let saved_zoom = load_app.state::<zoom::ZoomState>().get(MAIN_WINDOW_LABEL);
+        if (saved_zoom - 1.0).abs() > 0.001 {
+            let _ = zoom::apply_window_zoom(&win, saved_zoom, false);
+        }
+        let current_settings = load_app.state::<settings::SettingsState>().get();
+        let settings_js = settings::settings_init_js(&current_settings);
+        let _ = win.eval(format!(
+            "{settings_js} if (window.__ttnowApplySettings) window.__ttnowApplySettings(window.__TT_SETTINGS__); if (window.__ttnowSyncTitlebar) window.__ttnowSyncTitlebar(); if (window.__tiktoknowEnsureForegroundAudio) window.__tiktoknowEnsureForegroundAudio();"
+        ));
+        if !start_minimized && win.is_visible().unwrap_or(false) {
+            #[cfg(windows)]
+            let _ = audio::ensure_foreground_audio_ready();
+        }
+    })
     .on_navigation(move |url| {
         if is_allowed_in_page_navigation(url) {
             return true;
@@ -623,13 +732,12 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
             "[TikTok-Now] External link intercepted ({}), opening in OS default browser...",
             url
         );
-        let _ = nav_app;
         let _ = commands::auth::open_safe_url_internal(url.as_str());
         false
     })
     .on_document_title_changed(move |window, page_title| {
         let app = window.app_handle().clone();
-        let sync_cached_title = |win: &tauri::WebviewWindow| {
+        let sync_cached_title = |win: &tauri::WebviewWindow, force: bool| {
             let cached = cache_for_title
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -637,94 +745,73 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
             let desired =
                 cached.map_or_else(|| "TikTok-Now".to_string(), |u| format!("TikTok-Now (@{u})"));
             let mut last = title_guard.lock().unwrap_or_else(|e| e.into_inner());
-            if *last != desired && win.set_title(&desired).is_ok() {
+            if (force || *last != desired) && win.set_title(&desired).is_ok() {
                 *last = desired;
             }
         };
 
-        if let Some(rgb) = page_title.strip_prefix("TTNOWBG:") {
-            apply_page_theme_background(&window, rgb);
-            sync_cached_title(&window);
-            return;
-        }
-
-        if page_title.contains("LOGGED_IN") || page_title.starts_with("TIKTOKNOW:") {
-            let user = page_title
-                .trim_start_matches("TIKTOKNOW:")
-                .trim_start_matches("TIKTOKNOW_LOGGED_IN")
-                .trim()
-                .to_string();
-            let is_pure_numeric = !user.is_empty() && user.chars().all(|c| c.is_ascii_digit());
-
-            if !user.is_empty() && !is_pure_numeric {
-                *cache_for_title.lock().unwrap_or_else(|e| e.into_inner()) = Some(user.clone());
+        match parse_title_signal(&page_title) {
+            TitleSignal::Background(rgb) => {
+                apply_page_theme_background(&window, &rgb);
+                sync_cached_title(&window, true);
             }
-
-            let mut closed_any = false;
-            let popup_labels: Vec<String> = app
-                .webview_windows()
-                .keys()
-                .filter(|label| label.starts_with("popup-"))
-                .cloned()
-                .collect();
-            for label in popup_labels {
-                if let Some(popup_win) = app.get_webview_window(&label) {
-                    diag!(
-                        "[TikTok-Now] Logged-in toast/title detected. Closing popup window '{}' immediately!",
-                        label
-                    );
-                    let _ = popup_win.close();
-                    closed_any = true;
+            TitleSignal::LoggedIn(handle) => {
+                if let Some(user) = handle {
+                    *cache_for_title.lock().unwrap_or_else(|e| e.into_inner()) = Some(user);
                 }
-            }
 
-            if closed_any {
-                let _ = window.eval("window.location.reload();");
+                let mut closed_any = false;
+                let popup_labels: Vec<String> = app
+                    .webview_windows()
+                    .keys()
+                    .filter(|label| label.starts_with("popup-"))
+                    .cloned()
+                    .collect();
+                for label in popup_labels {
+                    if let Some(popup_win) = app.get_webview_window(&label) {
+                        diag!(
+                            "[TikTok-Now] Logged-in signal detected. Closing popup window '{}'!",
+                            label
+                        );
+                        let _ = popup_win.close();
+                        closed_any = true;
+                    }
+                }
+                if closed_any {
+                    let _ = window.eval("window.location.reload();");
+                }
+                sync_cached_title(&window, true);
             }
-
-            sync_cached_title(&window);
-        } else if !page_title.starts_with("TIKTOKNOW:")
-            && !page_title.starts_with("TIKTOKNOW_LOGGED_IN")
-        {
-            let cached = cache_for_title
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if cached.is_some() {
-                sync_cached_title(&window);
-            } else {
-                let _ = window.eval(TITLE_JS);
+            TitleSignal::Other => {
+                let has_cached = cache_for_title
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if has_cached {
+                    sync_cached_title(&window, false);
+                } else {
+                    let mut last_probe = last_title_probe.lock().unwrap_or_else(|e| e.into_inner());
+                    let due = last_probe
+                        .map(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                        .unwrap_or(true);
+                    if due {
+                        *last_probe = Some(std::time::Instant::now());
+                        drop(last_probe);
+                        let _ = window.eval(TITLE_JS);
+                    }
+                }
             }
         }
     })
+    .initialization_script(settings::settings_init_js(&saved_settings))
     .initialization_script(INIT_JS)
     .on_new_window(move |url, features| {
         let host = url.host_str().unwrap_or("");
         let path = url.path();
         let is_tiktok = is_tiktok_host(&url);
-        let is_oauth_provider_host = host == "accounts.google.com"
-            || host.ends_with(".google.com")
-            || host == "google.com"
-            || host == "appleid.apple.com"
-            || host.ends_with(".apple.com")
-            || host == "facebook.com"
-            || host.ends_with(".facebook.com")
-            || host == "twitter.com"
-            || host.ends_with(".twitter.com")
-            || host == "x.com"
-            || host.ends_with(".x.com")
-            || host == "microsoft.com"
-            || host.ends_with(".microsoft.com")
-            || host == "live.com"
-            || host.ends_with(".live.com")
-            || host == "login.microsoftonline.com"
-            || host.ends_with(".login.microsoftonline.com");
-        let is_login_path = path.contains("login")
-            || path.contains("auth")
-            || path.contains("sso")
-            || path.contains("passport");
-        let is_auth_provider =
-            url.as_str() == "about:blank" || is_oauth_provider_host || (is_tiktok && is_login_path);
+        let is_auth_provider = url.as_str() == "about:blank"
+            || is_oauth_provider_host(host)
+            || (is_tiktok && is_tiktok_login_path(path));
 
         if is_auth_provider {
             #[cfg(not(windows))]
@@ -753,18 +840,19 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
                     label,
                     WebviewUrl::External(url.clone()),
                 )
-                .title("TikTok-Now — Sign in")
+                .title("TikTok-Now Sign in")
                 .inner_size(w.max(500.0), h.max(600.0))
                 .center()
                 .background_color(Color(13, 14, 21, 255))
                 .initialization_script(POPUP_INIT_JS)
                 .on_navigation(move |nav_url| {
-                    let nav_path = nav_url.path();
+                    if !matches!(nav_url.scheme(), "http" | "https" | "about") {
+                        return false;
+                    }
                     let is_tiktok_nav = is_tiktok_host(nav_url);
-                    let is_login_selection = nav_path == "/login" || nav_path == "/login/";
+                    let still_login = is_tiktok_login_path(nav_url.path());
 
-                    if is_tiktok_nav && !is_login_selection && !flag_nav.load(Ordering::Relaxed) {
-                        flag_nav.store(true, Ordering::Relaxed);
+                    if is_tiktok_nav && !still_login && !flag_nav.swap(true, Ordering::Relaxed) {
                         let app = app_close.clone();
                         let label = label_close.clone();
                         std::thread::spawn(move || {
@@ -796,7 +884,11 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
             let _ = (&new_win_app, commands::auth::open_safe_url_internal(url.as_str()));
             NewWindowResponse::Deny
         } else {
-            NewWindowResponse::Allow
+            // Keep secondary TikTok links inside the hardened main window rather than spawning an unconfigured webview.
+            if let Some(main) = new_win_app.get_webview_window(MAIN_WINDOW_LABEL) {
+                let _ = main.navigate(url);
+            }
+            NewWindowResponse::Deny
         }
     })
     .build()
@@ -852,12 +944,7 @@ fn launch_main_window(app: &AppHandle, start_minimized: bool) -> Result<(), Stri
     Ok(())
 }
 
-// ── Downloader IPC & Media Helpers ──────────────────────────────────────────
-
-#[tauri::command]
-fn prepare_download_folder(app: AppHandle) -> Result<String, String> {
-    downloader::prepare_download_folder(&app).map(|dir| dir.to_string_lossy().into_owned())
-}
+// ── Downloader IPC & App Commands ──────────────────────────────────────────
 
 #[tauri::command]
 fn open_downloads_folder(app: AppHandle) -> Result<(), String> {
@@ -958,6 +1045,7 @@ pub(crate) fn open_downloader_window_internal(
     .inner_size(DOWNLOADER_WINDOW_WIDTH, DOWNLOADER_WINDOW_HEIGHT)
     .min_inner_size(DOWNLOADER_MIN_WIDTH, DOWNLOADER_MIN_HEIGHT)
     .resizable(true)
+    .zoom_hotkeys_enabled(false)
     .center()
     .visible(dl_visible_now)
     .background_color(Color(13, 14, 21, 255))
@@ -985,6 +1073,10 @@ pub(crate) fn open_downloader_window_internal(
         DOWNLOADER_MIN_WIDTH,
         DOWNLOADER_MIN_HEIGHT,
     );
+    let dl_zoom = app.state::<zoom::ZoomState>().get(DOWNLOADER_WINDOW_LABEL);
+    if (dl_zoom - 1.0).abs() > 0.001 {
+        let _ = zoom::apply_window_zoom(&dl_win, dl_zoom, false);
+    }
     if !dl_visible_now {
         let _ = dl_win.show();
         let _ = dl_win.set_focus();
@@ -1037,59 +1129,6 @@ async fn inspect_tiktok_post(
     .await
 }
 
-fn sanitize_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect()
-}
-
-fn resolve_cookie_header(app: &AppHandle, fallback_cookie: Option<&str>) -> Option<String> {
-    downloader::tiktok_auth_cookies(app, MAIN_WINDOW_LABEL).or_else(|| {
-        fallback_cookie
-            .map(sanitize_header_value)
-            .filter(|s| !s.is_empty())
-    })
-}
-
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-async fn download_media(
-    app: AppHandle,
-    url: String,
-    media_type: String,
-    referer: Option<String>,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
-    cookies: Option<String>,
-    user_agent: Option<String>,
-    audio_url: Option<String>,
-) -> Result<String, String> {
-    let cookie_header = resolve_cookie_header(&app, cookies.as_deref());
-    downloader::download_media_url(
-        &app,
-        url,
-        media_type,
-        referer,
-        subfolder,
-        file_stem,
-        cookie_header,
-        user_agent,
-        audio_url,
-    )
-    .await
-}
-
-#[tauri::command]
-async fn save_media_bytes(
-    app: AppHandle,
-    data: Vec<u8>,
-    media_type: String,
-    subfolder: Option<String>,
-    file_stem: Option<String>,
-) -> Result<String, String> {
-    downloader::save_media_bytes(&app, data, media_type, subfolder, file_stem).await
-}
-
 #[tauri::command]
 async fn save_caption_file(
     app: AppHandle,
@@ -1101,33 +1140,258 @@ async fn save_caption_file(
     downloader::save_caption_file(&app, post, custom_caption, subfolder, file_stem).await
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn download_post_selection(
     app: AppHandle,
+    cancel_state: tauri::State<'_, downloader::DownloadCancelState>,
     post: downloader::InspectedPost,
     item_index: usize,
     format_id: Option<String>,
     mode: String,
     custom_caption: Option<String>,
+    job_id: Option<String>,
 ) -> Result<downloader::DownloadOutcome, String> {
     let cookie_header = downloader::tiktok_auth_cookies(&app, MAIN_WINDOW_LABEL);
     downloader::download_post_selection(
         &app,
+        &cancel_state,
         post,
         item_index,
         format_id,
         mode,
         custom_caption,
         cookie_header,
+        job_id,
         Some(DOWNLOADER_WINDOW_LABEL),
     )
     .await
+}
+
+#[tauri::command]
+fn cancel_download(
+    cancel_state: tauri::State<'_, downloader::DownloadCancelState>,
+    job_id: Option<String>,
+) -> bool {
+    cancel_state.cancel_job(job_id.as_deref().unwrap_or("default"))
+}
+
+#[tauri::command]
+fn adjust_zoom(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    zoom_state: tauri::State<'_, zoom::ZoomState>,
+    action: String,
+) -> Result<f64, String> {
+    let parsed = zoom::parse_action(&action)?;
+    let label = window.label().to_string();
+    let next = zoom_state.apply_action(&label, parsed);
+    if parsed != zoom::ZoomAction::Get {
+        zoom::apply_window_zoom(&window, next, true)?;
+        if label == MAIN_WINDOW_LABEL {
+            if let Ok(dir) = app.path().app_data_dir() {
+                zoom::save_zoom(&dir, next);
+            }
+        }
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn get_settings(settings_state: tauri::State<'_, settings::SettingsState>) -> settings::AppSettings {
+    settings_state.get()
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateSettingsResponse {
+    settings: settings::AppSettings,
+    requires_restart: bool,
+}
+
+#[tauri::command]
+async fn update_settings(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    settings_state: tauri::State<'_, settings::SettingsState>,
+    patch: settings::SettingsPatch,
+) -> Result<UpdateSettingsResponse, String> {
+    let prev = settings_state.get();
+    let next = settings::apply_patch(prev.clone(), patch);
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    let next_for_save = next.clone();
+    tokio::task::spawn_blocking(move || settings::save_settings(&data_dir, &next_for_save))
+        .await
+        .map_err(|e| e.to_string())??;
+    settings_state.set(next.clone());
+
+    let mut requires_restart = false;
+    if prev.borderless_titlebar != next.borderless_titlebar
+        && window.set_decorations(!next.borderless_titlebar).is_err()
+    {
+        requires_restart = true;
+    }
+    if prev.mute_app_audio != next.mute_app_audio {
+        #[cfg(windows)]
+        {
+            let mute = next.mute_app_audio;
+            let _ = tokio::task::spawn_blocking(move || audio::set_user_muted(mute)).await;
+        }
+    }
+    if settings::ui_fields_differ(&prev, &next) {
+        let init_js = settings::settings_init_js(&next);
+        let _ = window.eval(format!(
+            "{init_js} if (window.__ttnowApplySettings) window.__ttnowApplySettings(window.__TT_SETTINGS__);"
+        ));
+    }
+
+    Ok(UpdateSettingsResponse {
+        settings: next,
+        requires_restart,
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WindowControlResponse {
+    maximized: bool,
+}
+
+#[tauri::command]
+fn window_control(
+    window: tauri::WebviewWindow,
+    action: String,
+) -> Result<WindowControlResponse, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "minimize" => {
+            window.minimize().map_err(|e| e.to_string())?;
+        }
+        "toggle_maximize" | "maximize" => {
+            if window.is_maximized().unwrap_or(false) {
+                window.unmaximize().map_err(|e| e.to_string())?;
+            } else {
+                window.maximize().map_err(|e| e.to_string())?;
+            }
+        }
+        "is_maximized" => {}
+        "close" => {
+            if window.label() == MAIN_WINDOW_LABEL {
+                tray::hide_window_to_tray(&window);
+            } else {
+                window.close().map_err(|e| e.to_string())?;
+            }
+        }
+        "drag" => {
+            window.start_dragging().map_err(|e| e.to_string())?;
+        }
+        other => return Err(format!("Unsupported window control action: {other}")),
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    Ok(WindowControlResponse { maximized })
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    app: AppHandle,
+) -> Result<updater::UpdateCheckResult, String> {
+    let res = tokio::task::spawn_blocking(move || {
+        updater::check_for_updates(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    app.state::<updater::UpdateState>().store(res.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn download_update(app: AppHandle) -> Result<updater::DownloadedUpdate, String> {
+    let updates_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| e.to_string())?
+        .join("TikTok-Now")
+        .join("Updates");
+    let cached = app
+        .state::<updater::UpdateState>()
+        .get()
+        .ok_or_else(|| "No verified update is cached. Check for updates first.".to_string())?;
+    let downloaded = tokio::task::spawn_blocking(move || {
+        let st = updater::UpdateState::default();
+        st.store(cached);
+        updater::download_cached_update(&st, &updates_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    // Reveal the Updates folder cleanly rather than launching a duplicate instance over the running app.
+    if let Some(parent) = Path::new(&downloaded.path).parent() {
+        let _ = open::that(parent);
+    }
+    Ok(downloaded)
+}
+
+#[tauri::command]
+fn restart_app(app: AppHandle) {
+    app.restart();
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn get_audio_status() -> audio::AudioStatus {
+    tokio::task::spawn_blocking(audio::get_audio_status)
+        .await
+        .unwrap_or(audio::AudioStatus {
+            supported: false,
+            muted: false,
+            user_muted: false,
+            hidden_muted: false,
+            volume: 1.0,
+            peak: 0.0,
+            active_sessions: 0,
+        })
+}
+
+#[cfg(not(windows))]
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnsupportedAudioStatus {
+    supported: bool,
+    muted: bool,
+    user_muted: bool,
+    hidden_muted: bool,
+    volume: f32,
+    peak: f32,
+    active_sessions: u32,
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn get_audio_status(
+    settings_state: tauri::State<'_, settings::SettingsState>,
+) -> Result<UnsupportedAudioStatus, String> {
+    let user_muted = settings_state.get().mute_app_audio;
+    Ok(UnsupportedAudioStatus {
+        supported: false,
+        muted: user_muted,
+        user_muted,
+        hidden_muted: false,
+        volume: 1.0,
+        peak: 0.0,
+        active_sessions: 0,
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(downloader::DownloaderProbeState::default())
+        .manage(downloader::DownloadCancelState::default())
+        .manage(settings::SettingsState::default())
+        .manage(updater::UpdateState::default())
+        .manage(zoom::ZoomState::default())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
@@ -1139,14 +1403,10 @@ pub fn run() {
                 audio::init(&data_dir);
             }
 
-            if let Err(_e) = tray::setup_tray(app.handle()) {
-                diag!("[TikTok-Now] Tray setup failed: {}", _e);
-            }
-
             let start_minimized = std::env::args().any(|arg| arg == "--minimized");
-            if let Err(_e) = launch_main_window(app.handle(), start_minimized) {
-                diag!("[TikTok-Now] Failed to launch main window: {}", _e);
-            }
+            tray::setup_tray(app.handle())?;
+            launch_main_window(app.handle(), start_minimized)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
             Ok(())
         })
@@ -1154,10 +1414,8 @@ pub fn run() {
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == MAIN_WINDOW_LABEL {
                     api.prevent_close();
-                    wake_watchdog();
                     if let Some(main) = window.get_webview_window(MAIN_WINDOW_LABEL) {
-                        let _ = main.eval("if (window.__onWindowHidden) window.__onWindowHidden();");
-                        let _ = main.hide();
+                        tray::hide_window_to_tray(&main);
                     }
                 }
             }
@@ -1167,12 +1425,11 @@ pub fn run() {
                 }
             }
             tauri::WindowEvent::Focused(true) if window.label() == MAIN_WINDOW_LABEL => {
+                // Delegate COM audio checks to the watchdog thread so UI focus never stalls.
                 wake_watchdog();
                 if window.is_visible().unwrap_or(false)
                     && !window.is_minimized().unwrap_or(false)
                 {
-                    #[cfg(windows)]
-                    let _ = audio::ensure_foreground_audio_ready();
                     if let Some(main) = window.get_webview_window(MAIN_WINDOW_LABEL) {
                         #[cfg(target_os = "linux")]
                         let _ = main.eval(
@@ -1188,18 +1445,23 @@ pub fn run() {
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            commands::auth::jump_to_external,
             commands::auth::open_external_url,
-            prepare_download_folder,
             open_downloads_folder,
-            download_media,
-            save_media_bytes,
             open_downloader_window,
             take_pending_downloader_context,
             inspect_tiktok_post,
             submit_downloader_probe,
             download_post_selection,
-            save_caption_file
+            cancel_download,
+            save_caption_file,
+            adjust_zoom,
+            get_settings,
+            update_settings,
+            window_control,
+            check_for_updates,
+            download_update,
+            restart_app,
+            get_audio_status
         ])
         .build(tauri::generate_context!())
         .expect(concat!(
@@ -1230,16 +1492,6 @@ pub fn run() {
                 }
             }
         });
-}
-
-/// Local-origin recognition shared by navigation interceptors.
-fn is_local_host(host: &str) -> bool {
-    host == "localhost"
-        || host == "tauri.localhost"
-        || host.ends_with(".localhost")
-        || host == "127.0.0.1"
-        || host == "[::1]"
-        || host == "ipc.localhost"
 }
 
 const TITLE_JS: &str = r#"
@@ -1344,8 +1596,9 @@ const POPUP_INIT_JS: &str = r#"
         setInterval(function() {
             try {
                 var isTikTok = location.hostname === 'tiktok.com' || location.hostname.endsWith('.tiktok.com');
-                var isLoginSelection = location.pathname === '/login' || location.pathname === '/login/';
-                if (isTikTok && !isLoginSelection) {
+                var p = (location.pathname || '').toLowerCase();
+                var isLoginFlow = p === '/login' || p.indexOf('/login/') === 0 || p.indexOf('/passport/') === 0 || p.indexOf('/auth/') === 0 || p.indexOf('/sso/') === 0;
+                if (isTikTok && !isLoginFlow) {
                     window.close();
                 }
             } catch (e) {}
@@ -1363,7 +1616,35 @@ mod tests {
         assert_eq!(parse_css_color_to_native("#fff"), Some(Color(255, 255, 255, 255)));
         assert_eq!(parse_css_color_to_native("rgb(18, 19, 24)"), Some(Color(18, 19, 24, 255)));
         assert_eq!(parse_css_color_to_native("13,14,21"), Some(Color(13, 14, 21, 255)));
+        assert_eq!(parse_css_color_to_native("13, 14, 21"), Some(Color(13, 14, 21, 255)));
         assert_eq!(parse_css_color_to_native("transparent"), None);
+    }
+
+    #[test]
+    fn blocks_dangerous_navigation_schemes_and_tightens_oauth_and_title_signals() {
+        assert!(!is_allowed_in_page_navigation(&Url::parse("file:///C:/Windows/win.ini").unwrap()));
+        assert!(!is_allowed_in_page_navigation(&Url::parse("javascript:alert(1)").unwrap()));
+        assert!(!is_allowed_in_page_navigation(&Url::parse("http://127.0.0.1:8080/secret").unwrap()));
+        assert!(is_allowed_in_page_navigation(&Url::parse("tauri://localhost/index.html").unwrap()));
+        assert!(is_allowed_in_page_navigation(&Url::parse("http://tauri.localhost/index.html").unwrap()));
+        assert!(is_allowed_in_page_navigation(&Url::parse("https://www.tiktok.com/@user").unwrap()));
+
+        assert!(is_oauth_provider_host("accounts.google.com"));
+        assert!(!is_oauth_provider_host("docs.google.com"));
+        assert!(is_tiktok_login_path("/login/qrcode"));
+        assert!(is_tiktok_login_path("/passport/web/auth/"));
+        assert!(!is_tiktok_login_path("/@author/video/123"));
+
+        assert_eq!(parse_title_signal("My Video LOGGED_IN today"), TitleSignal::Other);
+        assert_eq!(parse_title_signal("TIKTOKNOW_LOGGED_IN"), TitleSignal::LoggedIn(None));
+        assert_eq!(
+            parse_title_signal("TIKTOKNOW:alice"),
+            TitleSignal::LoggedIn(Some("alice".to_string()))
+        );
+        assert_eq!(
+            parse_title_signal("TTNOWBG:13,14,21"),
+            TitleSignal::Background("13,14,21".to_string())
+        );
     }
 
     #[test]
@@ -1396,4 +1677,5 @@ mod tests {
             PathBuf::from("app-local-data").join("downloader-profile")
         );
     }
+}
 }

@@ -18,19 +18,21 @@
       --border-strong: #3d445e;
       --ink: #f4f5f8;
       --muted: #9ea6bd;
-      --dim: #7f87a0;
+      --dim: #8c95ae;
       --accent: #00d4e0;
       --accent-hover: #00b8c4;
       --accent-ink: #071014;
       --focus: #00f2fe;
       --selection-bg: rgba(0, 242, 254, 0.24);
       --badge-bg: rgba(13, 14, 21, 0.92);
+      --scroll-thumb: rgba(244, 245, 248, 0.22);
+      --scroll-thumb-hover: rgba(244, 245, 248, 0.36);
+      --overlay-bg: rgba(8, 9, 15, 0.78);
       --loading-border: rgba(0, 242, 254, 0.45);
       --loading-bg: #101622;
       --ok: #34d399;
       --warn: #fbbf24;
       --err: #f87171;
-      --scroll-thumb: rgba(244, 245, 248, 0.22);
       --font-sans: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --space-1: 4px;
@@ -42,7 +44,7 @@
       --radius-sm: 8px;
       --radius-md: 12px;
       --radius-pill: 9999px;
-      --ease: cubic-bezier(0.2, 0, 0, 1);
+      --ease: cubic-bezier(0.23, 1, 0.32, 1);
     }
 
     * {
@@ -87,15 +89,25 @@
     }
 
     ::-webkit-scrollbar-thumb:hover {
-      background: rgba(244, 245, 248, 0.36);
+      background: var(--scroll-thumb-hover);
     }
 
     .workbench-app {
       height: 100dvh;
+      width: 100%;
+      max-width: 1180px;
+      margin: 0 auto;
       display: flex;
       flex-direction: column;
       background: var(--surface);
       color: var(--ink);
+    }
+
+    @media (min-width: 1182px) {
+      .workbench-app {
+        border-left: 1px solid var(--border);
+        border-right: 1px solid var(--border);
+      }
     }
 
     .topbar {
@@ -137,6 +149,8 @@
       letter-spacing: -0.015em;
       line-height: 1.2;
       color: var(--ink);
+      overflow-wrap: break-word;
+      min-width: 0;
     }
 
     .subtitle {
@@ -268,9 +282,24 @@
       color: var(--muted);
     }
 
-    .clear-input-btn:hover:not(:disabled) {
-      background: var(--well-hover);
-      color: var(--ink);
+    @media (hover: hover) and (pointer: fine) {
+      .clear-input-btn:hover:not(:disabled) {
+        background: var(--well-hover);
+        color: var(--ink);
+      }
+      input[type="text"]:hover:not(:disabled),
+      select:hover:not(:disabled),
+      textarea:hover:not(:disabled) {
+        border-color: var(--muted);
+      }
+      button:hover:not(:disabled) {
+        background: var(--well-hover);
+        border-color: var(--muted);
+      }
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
     }
 
     .clear-input-btn[hidden] {
@@ -298,12 +327,6 @@
     input[type="text"]::placeholder,
     textarea::placeholder {
       color: var(--dim);
-    }
-
-    input[type="text"]:hover:not(:disabled),
-    select:hover:not(:disabled),
-    textarea:hover:not(:disabled) {
-      border-color: var(--muted);
     }
 
     select {
@@ -356,7 +379,7 @@
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
-      transition: background-color 120ms var(--ease), border-color 120ms var(--ease), transform 80ms var(--ease);
+      transition: background-color 120ms var(--ease), border-color 120ms var(--ease), transform 110ms var(--ease);
     }
 
     button svg {
@@ -365,13 +388,8 @@
       flex-shrink: 0;
     }
 
-    button:hover:not(:disabled) {
-      background: var(--well-hover);
-      border-color: var(--muted);
-    }
-
     button:active:not(:disabled) {
-      transform: translateY(1px);
+      transform: scale(0.97);
     }
 
     button:disabled {
@@ -386,9 +404,8 @@
       font-weight: 600;
     }
 
-    button.primary:hover:not(:disabled) {
-      background: var(--accent-hover);
-      border-color: var(--accent-hover);
+    button[hidden] {
+      display: none;
     }
 
     button.compact-btn {
@@ -443,7 +460,7 @@
 
     .split-grid {
       display: grid;
-      grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 360px) minmax(0, 1fr);
       gap: var(--space-4);
       align-items: stretch;
       flex: 1 1 0;
@@ -526,9 +543,13 @@
       display: block;
       background: var(--media-bg);
       transform-origin: center center;
-      transition: transform 100ms var(--ease);
+      transition: none;
       user-select: none;
       pointer-events: none;
+    }
+
+    #preview-thumb.is-smooth-zoom {
+      transition: transform 160ms var(--ease);
     }
 
     .preview-box.is-zoomable {
@@ -540,22 +561,15 @@
       cursor: grabbing;
     }
 
-    .preview-box.is-panning #preview-thumb {
-      transition: none;
-    }
-
     .preview-zoom-bar {
-      position: absolute;
-      right: 10px;
-      bottom: 10px;
-      z-index: 2;
-      display: inline-flex;
+      display: flex;
       align-items: center;
-      gap: var(--space-1);
+      justify-content: space-between;
+      gap: var(--space-2);
       padding: var(--space-1) var(--space-2);
-      border-radius: var(--radius-pill);
-      border: 1px solid var(--border-strong);
-      background: var(--badge-bg);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--bg);
       color: var(--ink);
     }
 
@@ -564,15 +578,16 @@
     }
 
     .preview-zoom-bar .preview-zoom-btn {
-      height: 24px;
-      min-width: 24px;
+      height: 26px;
+      min-width: 28px;
       padding: 0 var(--space-2);
-      border-radius: var(--radius-pill);
-      font-size: 11px;
+      border-radius: 6px;
+      font-size: 12px;
     }
 
     .preview-zoom-slider {
-      width: 84px;
+      flex: 1 1 auto;
+      min-width: 72px;
       accent-color: var(--focus);
       cursor: pointer;
     }
@@ -796,9 +811,11 @@
 
     .progress-fill {
       height: 100%;
-      width: 0%;
+      width: 100%;
+      transform: scaleX(0);
+      transform-origin: left center;
       background: var(--focus);
-      transition: width 160ms var(--ease);
+      transition: transform 160ms var(--ease);
     }
 
     .status-footer {
@@ -840,10 +857,87 @@
       flex: 1 1 auto;
       min-width: 0;
       color: var(--muted);
-      font-size: 12px;
-      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-family: var(--font-sans);
       white-space: pre-wrap;
       word-break: break-word;
+    }
+
+    .shortcuts-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      background: var(--overlay-bg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: var(--space-4);
+    }
+
+    .shortcuts-backdrop[hidden] {
+      display: none;
+    }
+
+    .shortcuts-dialog {
+      width: min(440px, 100%);
+      max-height: 86dvh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-md);
+      padding: var(--space-4);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+
+    .shortcuts-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .shortcuts-title {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+    }
+
+    .shortcuts-list {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: var(--space-2) var(--space-3);
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .shortcuts-list dt {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      background: var(--well);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 6px;
+      text-align: center;
+    }
+
+    .shortcuts-list dd {
+      margin: 0;
+      align-self: center;
+    }
+
+    .ffmpeg-hint {
+      margin: 0;
+      font-size: 12px;
+      color: var(--warn);
+      line-height: 1.4;
+    }
+
+    .ffmpeg-hint[hidden] {
+      display: none;
     }
 
     .status-box[data-tone="ok"] { color: var(--ok); }
@@ -885,7 +979,7 @@
       }
     }
 
-    @media (max-width: 720px) {
+    @media (max-width: 820px) {
       .split-grid {
         grid-template-columns: minmax(0, 1fr);
       }
@@ -960,6 +1054,7 @@
       </div>
       <div class="topbar-right">
         <span class="engine-status" id="engine-badge" data-ready="idle" title="FFmpeg audio extraction and GIF conversion status">MP4 Direct</span>
+        <button type="button" id="shortcuts-btn" class="compact-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts">?</button>
         <button type="button" id="open-folder-btn" title="Open Downloads/TikTok-Now folder">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>
@@ -991,6 +1086,7 @@
           Paste
         </button>
         <button type="button" id="inspect-btn" class="primary">Inspect Link</button>
+        <button type="button" id="cancel-btn" hidden>Cancel</button>
       </div>
     </section>
 
@@ -1013,13 +1109,14 @@
               <span id="preview-empty-text">Preview loads automatically on inspection</span>
             </div>
             <span class="preview-tag" id="preview-tag" hidden>MP4</span>
-            <div class="preview-zoom-bar" id="preview-zoom-bar" role="group" aria-label="Preview zoom" hidden>
-              <button type="button" class="preview-zoom-btn" id="preview-zoom-out-btn" aria-label="Zoom out preview" title="Zoom out (-)">-</button>
-              <input type="range" class="preview-zoom-slider" id="preview-zoom-slider" min="100" max="400" step="5" value="100" aria-label="Image zoom level">
-              <span class="preview-zoom-label" id="preview-zoom-label">100%</span>
-              <button type="button" class="preview-zoom-btn" id="preview-zoom-in-btn" aria-label="Zoom in preview" title="Zoom in (+)">+</button>
-              <button type="button" class="preview-zoom-btn" id="preview-zoom-reset-btn" aria-label="Reset zoom to fit" title="Reset zoom (0 or F)">Fit</button>
-            </div>
+          </div>
+
+          <div class="preview-zoom-bar" id="preview-zoom-bar" role="group" aria-label="Preview zoom" hidden>
+            <button type="button" class="preview-zoom-btn" id="preview-zoom-out-btn" aria-label="Zoom out preview" title="Zoom out (-)">-</button>
+            <input type="range" class="preview-zoom-slider" id="preview-zoom-slider" min="100" max="400" step="5" value="100" aria-label="Image zoom level">
+            <span class="preview-zoom-label" id="preview-zoom-label">100%</span>
+            <button type="button" class="preview-zoom-btn" id="preview-zoom-in-btn" aria-label="Zoom in preview" title="Zoom in (+)">+</button>
+            <button type="button" class="preview-zoom-btn" id="preview-zoom-reset-btn" aria-label="Reset zoom to fit" title="Reset zoom (0 or F)">Fit</button>
           </div>
 
           <div class="slide-strip" id="slide-strip" role="group" aria-label="Carousel media items" hidden></div>
@@ -1110,12 +1207,29 @@
             </button>
           </div>
           <p class="actions-note" id="actions-note">Save Full Post exports all post media alongside caption.txt and metadata.json into one folder.</p>
+          <p class="ffmpeg-hint" id="ffmpeg-hint" hidden>FFmpeg was not found on this PC. Audio extraction (.m4a) and GIF export require FFmpeg in PATH.</p>
         </div>
       </div>
     </section>
 
+    <div class="shortcuts-backdrop" id="shortcuts-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts" hidden>
+      <div class="shortcuts-dialog">
+        <div class="shortcuts-head">
+          <h2 class="shortcuts-title">Keyboard Shortcuts</h2>
+          <button type="button" id="shortcuts-close-btn" class="compact-btn" aria-label="Close shortcuts">Close</button>
+        </div>
+        <dl class="shortcuts-list">
+          <dt>Ctrl/Cmd + L</dt><dd>Focus link input</dd>
+          <dt>Left / Right</dt><dd>Previous or next carousel slide</dd>
+          <dt>+ / - / 0 or F</dt><dd>Zoom image preview (or reset to fit)</dd>
+          <dt>Ctrl/Cmd + = / - / 0</dt><dd>Adjust Downloader window zoom</dd>
+          <dt>Esc</dt><dd>Close shortcuts dialog</dd>
+        </dl>
+      </div>
+    </div>
+
     <footer class="status-footer" id="status-footer" data-busy="0">
-      <div class="progress-track" id="progress-track" hidden aria-hidden="true">
+      <div class="progress-track" id="progress-track" role="progressbar" aria-label="Bundle download progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden>
         <div class="progress-fill" id="progress-fill"></div>
       </div>
       <div class="status-row">

@@ -1,24 +1,22 @@
-//! Windows audio-session control for TikTok-Now.
+//! Windows Core Audio session controller for TikTok-Now.
 //!
-//! Combines IG-Now's multi-endpoint `AudioSessionKeepAlive` + grouping GUID +
-//! foreground focus unmute with X-Now's crash-safe `audio-muted.flag` marker
-//! and `Mode::{Hidden, Visible, Release}` reconciliation:
 //! - Brands and groups all process-tree sessions as `"TikTok-Now"` with the
 //!   application icon across every active render endpoint (`EnumAudioEndpoints`).
-//! - Silences the process tree while hidden/minimized and records
-//!   `audio-muted.flag` on disk so a crash while hidden cannot leave the app
-//!   permanently muted on the next launch.
-//! - Unmutes on visible transition, on newly-created sessions, and while the
-//!   window is in foreground focus; releases held mutes cleanly on exit.
+//! - Separates `HIDDEN_MUTED` (pause-on-minimize/hide) from `USER_MUTED`
+//!   (`muteAppAudio` setting) and preserves external Windows Volume Mixer /
+//!   EarTrumpet mutes permanently (never unmuted by watchdog or focus events).
+//! - Records `audio-muted.flag` while hidden-muted so a crash while hidden
+//!   recovers on the next launch once a session actually appears.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use serde::Serialize;
 use windows::core::{w, Interface, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, RPC_E_CHANGED_MODE};
-#[cfg(debug_assertions)]
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEnumerator,
@@ -37,14 +35,29 @@ const APP_DISPLAY_NAME: &str = "TikTok-Now";
 const TIKTOK_NOW_AUDIO_GROUP: GUID = GUID::from_u128(0x7c8e1a42_3b5f_4d91_b2a0_81d4e6f93402);
 const MARKER_FILE: &str = "audio-muted.flag";
 
+static HIDDEN_MUTED: AtomicBool = AtomicBool::new(false);
+static USER_MUTED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStatus {
+    pub supported: bool,
+    pub muted: bool,
+    pub user_muted: bool,
+    pub hidden_muted: bool,
+    pub volume: f32,
+    pub peak: f32,
+    pub active_sessions: u32,
+}
+
 /// What the watchdog wants this app's audio sessions to be doing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Window hidden: mute every session in the tree, including new ones.
     Hidden,
-    /// Window visible: clear mutes that should not persist.
+    /// Window visible: clear only TikTok-Now's own held mutes (or crash recovery).
     Visible,
-    /// App exit: unmute what TikTok-Now muted and drop the marker.
+    /// App exit: unmute what TikTok-Now muted (unless user-muted) and drop the marker.
     Release,
 }
 
@@ -56,24 +69,52 @@ enum Action {
     Keep,
 }
 
-fn decide(mode: Mode, transition: bool, is_new: bool, muted: bool, ours: bool) -> Action {
+fn decide(
+    mode: Mode,
+    transition: bool,
+    crash_recovered: bool,
+    muted: bool,
+    ours: bool,
+    user_muted: bool,
+) -> Action {
     match mode {
         Mode::Hidden if !muted => Action::Mute,
         Mode::Hidden => Action::Keep,
-        Mode::Visible if muted && (transition || is_new) => Action::Unmute,
+        Mode::Visible if user_muted && !muted => Action::Mute,
+        Mode::Visible if user_muted => Action::Keep,
+        Mode::Visible if muted && (ours || (crash_recovered && transition)) => Action::Unmute,
         Mode::Visible => Action::Keep,
-        Mode::Release if ours && muted => Action::Unmute,
+        Mode::Release if ours && muted && !user_muted => Action::Unmute,
         Mode::Release => Action::Keep,
     }
+}
+
+pub fn is_user_muted() -> bool {
+    USER_MUTED.load(Ordering::Acquire)
+}
+
+pub fn is_hidden_muted() -> bool {
+    HIDDEN_MUTED.load(Ordering::Acquire)
+}
+
+pub fn set_user_muted(muted: bool) {
+    USER_MUTED.store(muted, Ordering::Release);
+    // Keep HIDDEN_MUTED independent so toggling muteAppAudio never traps it ON.
+    let target = if is_hidden_muted() {
+        Mode::Hidden
+    } else {
+        Mode::Visible
+    };
+    let _ = sync(target);
 }
 
 #[derive(Default)]
 struct Book {
     muted_by_us: HashSet<String>,
-    branded: HashSet<String>,
     marker: Option<PathBuf>,
     marker_on: bool,
     was_hidden: bool,
+    crash_recovered: bool,
 }
 
 fn book() -> MutexGuard<'static, Book> {
@@ -86,9 +127,11 @@ fn book() -> MutexGuard<'static, Book> {
 /// Initialize the crash-safe mute marker in the app data directory.
 pub fn init(data_dir: &Path) {
     let marker = data_dir.join(MARKER_FILE);
+    let exists = marker.exists();
     let mut guard = book();
-    guard.was_hidden = marker.exists();
-    guard.marker_on = guard.was_hidden;
+    guard.was_hidden = exists;
+    guard.crash_recovered = exists;
+    guard.marker_on = exists;
     guard.marker = Some(marker);
 }
 
@@ -331,6 +374,8 @@ impl Drop for AudioSessionKeepAlive {
     }
 }
 
+/// Registers branded keepalive sessions. Only applies mute when `start_muted` is `true`
+/// so endpoint hotplugs while visible never undo an external Volume Mixer/EarTrumpet mute.
 pub fn register_app_sessions_with_mute(start_muted: bool) -> AudioSessionKeepAlive {
     let mut handles = Vec::new();
     let mut com_initialized = false;
@@ -350,8 +395,22 @@ pub fn register_app_sessions_with_mute(start_muted: bool) -> AudioSessionKeepAli
                 if let Ok(ctrl) = manager.GetAudioSessionControl(Some(&TIKTOK_NOW_AUDIO_GROUP), 0)
                 {
                     brand_audio_session(&ctrl);
-                    if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
-                        let _ = vol.SetMute(start_muted, std::ptr::null());
+                    if start_muted {
+                        if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                            if vol.SetMute(true, std::ptr::null()).is_ok() {
+                                if let Ok(c2) = ctrl.cast::<IAudioSessionControl2>() {
+                                    if let Ok(id_pw) = c2.GetSessionInstanceIdentifier() {
+                                        let id = id_pw.to_string().unwrap_or_default();
+                                        CoTaskMemFree(Some(id_pw.0 as _));
+                                        if !id.is_empty() {
+                                            let mut guard = book();
+                                            guard.muted_by_us.insert(id);
+                                            persist_marker(&mut guard, true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     handles.push(ctrl);
                 }
@@ -364,49 +423,53 @@ pub fn register_app_sessions_with_mute(start_muted: bool) -> AudioSessionKeepAli
     }
 }
 
-pub fn register_app_sessions() -> AudioSessionKeepAlive {
-    register_app_sessions_with_mute(false)
-}
-
 /// Reconcile this app's audio sessions with `mode` across all active render endpoints.
-/// Returns `true` if at least one session mute state was changed.
+/// Never overrides external Volume Mixer or EarTrumpet mutes.
 pub fn sync(mode: Mode) -> bool {
+    let user_muted = is_user_muted();
+    match mode {
+        Mode::Hidden => HIDDEN_MUTED.store(true, Ordering::Release),
+        Mode::Visible => HIDDEN_MUTED.store(false, Ordering::Release),
+        Mode::Release => {}
+    }
+
     let mut changed = false;
     let mut seen = HashSet::new();
     let enumerated = unsafe {
         enumerate_app_sessions(|_pid, id_opt, session, volume| {
-            let id = match id_opt {
-                Some(s) => s.to_string(),
-                None => return,
+            let Some(id) = id_opt.map(str::to_string) else {
+                return;
             };
             seen.insert(id.clone());
 
-            let mut guard = book();
-            let transition = mode == Mode::Visible && guard.was_hidden;
-            let is_new = guard.branded.insert(id.clone());
-            if is_new {
-                brand_audio_session(session);
-            } else {
-                // Keep label/icon intact if Chromium resets display metadata.
-                brand_audio_session(session);
-            }
-
+            // Keep display name, icon, and grouping intact without holding `book()`.
+            brand_audio_session(session);
             let Ok(muted) = volume.GetMute() else {
                 return;
             };
             let muted = muted.as_bool();
-            let ours = guard.muted_by_us.contains(&id);
 
-            match decide(mode, transition, is_new, muted, ours) {
+            let (transition, crash_recovered, ours) = {
+                let guard = book();
+                (
+                    mode == Mode::Visible && guard.was_hidden,
+                    guard.crash_recovered,
+                    guard.muted_by_us.contains(&id),
+                )
+            };
+
+            match decide(mode, transition, crash_recovered, muted, ours, user_muted) {
                 Action::Mute => {
                     if volume.SetMute(true, std::ptr::null()).is_ok() {
-                        guard.muted_by_us.insert(id);
+                        if mode == Mode::Hidden {
+                            book().muted_by_us.insert(id);
+                        }
                         changed = true;
                     }
                 }
                 Action::Unmute => {
                     if volume.SetMute(false, std::ptr::null()).is_ok() {
-                        guard.muted_by_us.remove(&id);
+                        book().muted_by_us.remove(&id);
                         changed = true;
                     }
                 }
@@ -417,76 +480,93 @@ pub fn sync(mode: Mode) -> bool {
 
     if enumerated {
         let mut guard = book();
-        guard.branded.retain(|id| seen.contains(id));
-        guard.muted_by_us.retain(|id| seen.contains(id));
+        let saw_session = !seen.is_empty();
+        if saw_session {
+            guard.muted_by_us.retain(|id| seen.contains(id));
+        }
         if mode == Mode::Release {
             guard.muted_by_us.clear();
+            guard.crash_recovered = false;
+            guard.was_hidden = false;
+        } else if mode == Mode::Hidden {
+            guard.was_hidden = true;
+        } else if mode == Mode::Visible && saw_session {
+            // Only clear crash recovery once at least one real session was reconciled.
+            guard.was_hidden = false;
+            guard.crash_recovered = false;
         }
-        match mode {
-            Mode::Hidden => guard.was_hidden = true,
-            Mode::Visible => guard.was_hidden = false,
-            Mode::Release => {}
-        }
-        let hold = !guard.muted_by_us.is_empty();
+        let hold = !guard.muted_by_us.is_empty() || (mode == Mode::Visible && guard.crash_recovered);
         persist_marker(&mut guard, hold);
     }
     changed
 }
 
-/// Ensures every audio session in TikTok-Now's process tree stays labeled
-/// `"TikTok-Now"` with the app icon/group and unmuted while foreground/visible.
+/// Ensures sessions stay branded and reconciles held/crash-recovery mutes without
+/// ever overriding external Volume Mixer or EarTrumpet mutes.
 pub fn ensure_foreground_audio_ready() -> bool {
-    let mut unmuted_any = false;
-    let enumerated = unsafe {
-        enumerate_app_sessions(|_, id_opt, session, volume| {
-            brand_audio_session(session);
-            if matches!(volume.GetMute(), Ok(m) if m.as_bool())
-                && volume.SetMute(false, std::ptr::null()).is_ok()
-            {
-                unmuted_any = true;
-                if let Some(id) = id_opt {
-                    book().muted_by_us.remove(id);
+    if is_hidden_muted() {
+        return false;
+    }
+    sync(Mode::Visible)
+}
+
+/// Snapshot of live Windows Core Audio session status for the Settings audio monitor.
+pub fn get_audio_status() -> AudioStatus {
+    let mut any_muted = false;
+    let mut max_volume = 0.0f32;
+    let mut max_peak = 0.0f32;
+    let mut active_sessions = 0u32;
+
+    let ok = unsafe {
+        enumerate_app_sessions(|_, _, session, volume| {
+            active_sessions = active_sessions.saturating_add(1);
+            if matches!(volume.GetMute(), Ok(m) if m.as_bool()) {
+                any_muted = true;
+            }
+            if let Ok(level) = volume.GetMasterVolume() {
+                max_volume = max_volume.max(level.clamp(0.0, 1.0));
+            }
+            if let Ok(meter) = session.cast::<IAudioMeterInformation>() {
+                if let Ok(peak) = meter.GetPeakValue() {
+                    max_peak = max_peak.max(peak.clamp(0.0, 1.0));
                 }
             }
         })
     };
-    if enumerated {
-        let mut guard = book();
-        guard.was_hidden = false;
-        let hold = !guard.muted_by_us.is_empty();
-        persist_marker(&mut guard, hold);
+
+    let user_muted = is_user_muted();
+    let hidden_muted = is_hidden_muted();
+    AudioStatus {
+        supported: ok,
+        muted: any_muted || user_muted || hidden_muted,
+        user_muted,
+        hidden_muted,
+        volume: if active_sessions == 0 {
+            1.0
+        } else {
+            max_volume
+        },
+        peak: if any_muted || user_muted || hidden_muted {
+            0.0
+        } else {
+            max_peak
+        },
+        active_sessions,
     }
-    unmuted_any
 }
 
-/// Diagnostic: print every audio session owned by this app's process tree with
-/// its MUTE flag, MASTER VOLUME, and peak meter. Debug builds only.
 #[cfg(debug_assertions)]
 pub fn report_audio_state() {
-    let mut found = 0;
-    unsafe {
-        enumerate_app_sessions(|pid, _, session, volume| {
-            brand_audio_session(session);
-            let muted = volume
-                .GetMute()
-                .map(|m| if m.as_bool() { "yes" } else { "no" })
-                .unwrap_or("?");
-            let level = volume.GetMasterVolume().unwrap_or(-1.0);
-            let peak = session
-                .cast::<IAudioMeterInformation>()
-                .ok()
-                .and_then(|m| m.GetPeakValue().ok())
-                .unwrap_or(-1.0);
-            eprintln!(
-                "[TikTok-Now] Audio state: pid={} muted={} volume={:.2} peak={:.4}",
-                pid, muted, level, peak
-            );
-            found += 1;
-        });
-    }
-    if found == 0 {
-        eprintln!("[TikTok-Now] Audio state: no sessions in the process tree");
-    }
+    let status = get_audio_status();
+    eprintln!(
+        "[TikTok-Now] Audio state: sessions={} muted={} user_muted={} hidden_muted={} volume={:.2} peak={:.4}",
+        status.active_sessions,
+        status.muted,
+        status.user_muted,
+        status.hidden_muted,
+        status.volume,
+        status.peak
+    );
 }
 
 #[cfg(test)]
@@ -504,59 +584,63 @@ mod tests {
     #[test]
     fn hiding_mutes_audible_sessions_and_keeps_muted_ones() {
         assert_eq!(
-            decide(Mode::Hidden, false, false, false, false),
+            decide(Mode::Hidden, false, false, false, false, false),
             Action::Mute
         );
         assert_eq!(
-            decide(Mode::Hidden, false, true, false, false),
+            decide(Mode::Hidden, false, false, true, true, false),
+            Action::Keep
+        );
+    }
+
+    #[test]
+    fn external_volume_mixer_mute_is_preserved_across_restore_and_new_sessions() {
+        // External mute (`ours = false`, `crash_recovered = false`) must never be undone.
+        assert_eq!(
+            decide(Mode::Visible, true, false, true, false, false),
+            Action::Keep
+        );
+        assert_eq!(
+            decide(Mode::Visible, false, false, true, false, false),
+            Action::Keep
+        );
+        // Our own hide-mute (`ours = true`) is cleanly unmuted when visible and not user-muted.
+        assert_eq!(
+            decide(Mode::Visible, true, false, true, true, false),
+            Action::Unmute
+        );
+        // Crash recovery unmutes once on transition when not user-muted.
+        assert_eq!(
+            decide(Mode::Visible, true, true, true, false, false),
+            Action::Unmute
+        );
+        // Explicit `user_muted` always keeps muted and mutes audible sessions.
+        assert_eq!(
+            decide(Mode::Visible, true, true, false, false, true),
             Action::Mute
         );
         assert_eq!(
-            decide(Mode::Hidden, false, false, true, true),
+            decide(Mode::Visible, true, true, true, true, true),
             Action::Keep
         );
     }
 
     #[test]
-    fn first_visible_sync_after_hiding_clears_every_mute() {
+    fn release_lifts_only_our_mutes_when_not_user_muted() {
         assert_eq!(
-            decide(Mode::Visible, true, false, true, false),
+            decide(Mode::Release, false, false, true, true, false),
             Action::Unmute
         );
         assert_eq!(
-            decide(Mode::Visible, true, false, true, true),
-            Action::Unmute
-        );
-        assert_eq!(
-            decide(Mode::Visible, true, false, false, false),
-            Action::Keep
-        );
-    }
-
-    #[test]
-    fn new_muted_session_is_cleared_while_visible_and_manual_mute_kept() {
-        assert_eq!(
-            decide(Mode::Visible, false, true, true, false),
-            Action::Unmute
-        );
-        assert_eq!(
-            decide(Mode::Visible, false, false, true, false),
-            Action::Keep
-        );
-    }
-
-    #[test]
-    fn release_lifts_only_our_mutes() {
-        assert_eq!(
-            decide(Mode::Release, false, false, true, true),
-            Action::Unmute
-        );
-        assert_eq!(
-            decide(Mode::Release, false, false, true, false),
+            decide(Mode::Release, false, false, true, true, true),
             Action::Keep
         );
         assert_eq!(
-            decide(Mode::Release, false, false, false, true),
+            decide(Mode::Release, false, false, true, false, false),
+            Action::Keep
+        );
+        assert_eq!(
+            decide(Mode::Release, false, false, false, true, false),
             Action::Keep
         );
     }
@@ -565,14 +649,12 @@ mod tests {
     fn audio_session_control_works_on_sta_thread_and_brands_tiktok_now() {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let _keepalive = register_app_sessions();
+            let _keepalive = register_app_sessions_with_mute(false);
             let _muted_keepalive = register_app_sessions_with_mute(true);
             let _ = ensure_foreground_audio_ready();
+            let status = get_audio_status();
+            assert!(status.supported);
             let _ = active_render_endpoint_ids();
-            for _ in 0..100 {
-                let tree = process_tree();
-                assert!(tree.contains(&std::process::id()));
-            }
             if hr.is_ok() {
                 CoUninitialize();
             }
@@ -582,13 +664,24 @@ mod tests {
     #[test]
     fn audio_session_keepalive_safe_on_uninitialized_worker_thread() {
         std::thread::spawn(|| {
-            let keepalive = register_app_sessions();
+            let keepalive = register_app_sessions_with_mute(false);
             drop(keepalive);
             let muted_keepalive = register_app_sessions_with_mute(true);
             drop(muted_keepalive);
         })
         .join()
         .expect("worker thread COM keepalive drop must not fail or panic");
+    }
+
+    #[test]
+    fn set_user_muted_does_not_trap_hidden_muted() {
+        HIDDEN_MUTED.store(false, Ordering::Release);
+        set_user_muted(true);
+        assert!(is_user_muted());
+        assert!(!is_hidden_muted());
+        set_user_muted(false);
+        assert!(!is_user_muted());
+        assert!(!is_hidden_muted());
     }
 
     #[test]
@@ -602,12 +695,13 @@ mod tests {
 
         let mut g = Book {
             was_hidden: flag.exists(),
+            crash_recovered: flag.exists(),
             marker_on: flag.exists(),
             marker: Some(flag.clone()),
             ..Default::default()
         };
         assert!(g.was_hidden);
-        assert!(g.marker_on);
+        assert!(g.crash_recovered);
         persist_marker(&mut g, false);
         assert!(!flag.exists());
         assert!(!g.marker_on);

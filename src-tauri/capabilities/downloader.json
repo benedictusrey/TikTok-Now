@@ -8,13 +8,13 @@
   "local": true,
   "permissions": [
     "core:default",
-    "allow-open-downloader-window",
     "allow-take-pending-downloader-context",
     "allow-inspect-tiktok-post",
     "allow-download-post-selection",
+    "allow-cancel-download",
     "allow-save-caption-file",
     "allow-open-downloads-folder",
     "allow-open-external-url",
-    "allow-prepare-download-folder"
+    "allow-adjust-zoom"
   ]
 }

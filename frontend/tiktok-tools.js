@@ -1,24 +1,23 @@
 // Copyright (c) 2026 Benedictus Reynaldo Hartanto (@benedictusrey). All rights reserved.
-// TikTok-Now — Desktop Engine & Downloader Integration (v2.2.0)
+// TikTok-Now — Desktop Engine, Settings, Smart Audio & Downloader Integration (v2.3.0)
 // Licensed under the MIT License.
 
 (function () {
   'use strict';
 
   var isTikTokPage = location.hostname === 'tiktok.com' || location.hostname.endsWith('.tiktok.com');
+  var _ttnowPageLoaded = document.readyState === 'complete';
+  var _ttnowSyncTitlebarRef = null;
 
-  // ── 0. Immediate Dark Canvas at Document Creation (No White Flash) ───────
+  // ── 0. Temporary Anti-Flash Dark Canvas (yields to TikTok Light Mode) ──
   if (isTikTokPage) {
     var forceDarkCSS = document.createElement('style');
     forceDarkCSS.id = 'tiktok-now-dark-canvas';
-    forceDarkCSS.textContent = 'html, body { background-color: #0d0e15 !important; color: #ffffff !important; }';
+    forceDarkCSS.textContent = 'html, body { background-color: #0d0e15; color: #f4f5f8; }';
     var appendDarkCanvas = function () {
       var root = document.head || document.documentElement;
       if (root && !document.getElementById('tiktok-now-dark-canvas')) {
         root.appendChild(forceDarkCSS);
-      }
-      if (document.documentElement) {
-        document.documentElement.style.backgroundColor = '#0d0e15';
       }
     };
     if (document.documentElement || document.head) {
@@ -32,6 +31,20 @@
       });
       darkCanvasObserver.observe(document, { childList: true, subtree: true });
     }
+    window.addEventListener('load', function () {
+      _ttnowPageLoaded = true;
+      setTimeout(function () {
+        try {
+          var el = document.getElementById('tiktok-now-dark-canvas');
+          var appMode = (document.documentElement && document.documentElement.getAttribute('data-ttnow-appearance'))
+            || (window.__TT_SETTINGS__ && window.__TT_SETTINGS__.appearance) || 'match';
+          if (el && appMode === 'match') {
+            el.remove();
+            if (_ttnowSyncTitlebarRef) _ttnowSyncTitlebarRef();
+          }
+        } catch (_) {}
+      }, 250);
+    }, { once: true });
   }
 
   // ── Network Cache Hook (Early, catches TikTok feed/detail JSON) ──────────
@@ -99,7 +112,11 @@
       return origFetch.apply(this, arguments).then(function (res) {
         try {
           var url = (res && res.url) || '';
-          if (res && res.ok && /\/api\/(?:post|item|recommend|user|search|related|aweme)/i.test(url)) {
+          var ct = (res && res.headers && typeof res.headers.get === 'function')
+            ? String(res.headers.get('content-type') || '').toLowerCase()
+            : '';
+          if (res && res.ok && /\/api\/(?:post|item|recommend|user|search|related|aweme)/i.test(url)
+              && (!ct || ct.indexOf('json') !== -1)) {
             var clone = res.clone();
             clone.text().then(ingestTikTokJsonText).catch(function () {});
           }
@@ -138,12 +155,17 @@
   }
 
   function start() {
+    if (window.__ttnowStarted) return;
+    window.__ttnowStarted = true;
     try {
       window.__tiktoknow_is_dm = function () {
         return location.pathname === '/messages' || location.pathname.indexOf('/messages/') === 0;
       };
 
       function getInvoke() {
+        if (window.__ttnowBridge && typeof window.__ttnowBridge.invoke === 'function') {
+          return function (cmd, args) { return window.__ttnowBridge.invoke(cmd, args); };
+        }
         if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
           return function (cmd, args) { return window.__TAURI_INTERNALS__.invoke(cmd, args); };
         }
@@ -159,15 +181,44 @@
         return fn(cmd, args);
       }
 
-      // ── Platform & Motion Helpers ────────────────────────────────────────
+      // ── Platform Helper ──────────────────────────────────────────────────
       function isLinuxWebKitRuntime() {
         return /Linux/i.test(String((navigator && navigator.platform) || ''))
           && !/(?:Chrome|Chromium|Edg)\//i.test(String((navigator && navigator.userAgent) || ''));
       }
+      if (typeof window.__ttnowDisableBackdropBlur !== 'boolean') {
+        window.__ttnowDisableBackdropBlur = isLinuxWebKitRuntime();
+      }
 
-      function prefersReducedMotion() {
-        return typeof window.matchMedia === 'function'
-          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      function normalizeSettings(raw) {
+        var src = (raw && typeof raw === 'object') ? raw : {};
+        var app = String(src.appearance || 'match').toLowerCase();
+        if (app !== 'graphite' && app !== 'amoled') app = 'match';
+        return {
+          borderlessTitlebar: src.borderlessTitlebar !== false,
+          showDownloadButton: src.showDownloadButton !== false,
+          muteVideosByDefault: Boolean(src.muteVideosByDefault),
+          muteAppAudio: Boolean(src.muteAppAudio),
+          appearance: app,
+          autoCheckUpdates: src.autoCheckUpdates !== false,
+          lastUpdateCheckAt: Number(src.lastUpdateCheckAt) || 0
+        };
+      }
+
+      var state = {
+        settings: normalizeSettings(window.__TT_SETTINGS__),
+        userAudioPreference: (window.__TT_SETTINGS__ && window.__TT_SETTINGS__.muteVideosByDefault) ? 'muted' : 'auto',
+        volumeGuardSuppressed: false,
+        ignoreVolumeChangeUntil: 0,
+        settingsModal: null,
+        audioPollTimer: null,
+        titlebarResizeBound: false,
+        titlebarResizeTimer: null,
+        settingsDomHooked: false
+      };
+
+      function isMacPlatform() {
+        return /mac/i.test(String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || ''));
       }
 
       function isWindowForeground() {
@@ -235,30 +286,33 @@
         return null;
       }
 
-      // ── 0b. Targeted Auth Toast Detection (No innerText Reflow Jank!) ────
+      // ── 0b. Targeted Auth Toast Detection (strictly toast/alert nodes) ───
       function checkAuthToastNodes(root) {
-        if (!root || !root.querySelectorAll) return false;
-        var candidates = root.querySelectorAll('[role="alert"], [role="status"], [class*="Toast"], [class*="toast"], [class*="Notice"], [data-e2e*="modal"], [class*="Modal"], [role="dialog"]');
+        if (!root) return false;
+        var toastSel = '[role="alert"], [role="status"], [class*="Toast"], [class*="toast"]';
+        var candidates = [];
+        if (root.matches && root.matches(toastSel)) candidates.push(root);
+        if (root.querySelectorAll) {
+          var inner = root.querySelectorAll(toastSel);
+          for (var k = 0; k < inner.length; k++) candidates.push(inner[k]);
+        }
         for (var i = 0; i < candidates.length; i++) {
           var txt = candidates[i].textContent || '';
-          if (txt.length < 160 && (txt.indexOf('Logged in') !== -1 || txt.indexOf('Login success') !== -1)) {
+          if (txt.length < 120 && (txt.indexOf('Logged in') !== -1 || txt.indexOf('Login success') !== -1)) {
             return true;
           }
         }
         return false;
       }
 
-      // ── 0c. Captcha & Slider Dragging Fix ────────────────────────────────
+      // ── 0c. Captcha & Slider Dragging Fix (scoped to captcha containers) ─
       document.addEventListener('dragstart', function (e) {
+        if (_carouselDrag) { e.preventDefault(); return; }
         if (!e.target || !e.target.closest) return;
         if (e.target.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
         var tag = e.target.tagName ? e.target.tagName.toUpperCase() : '';
         if (tag === 'IMG' || tag === 'SVG'
-          || e.target.closest('[class*="captcha"]')
-          || e.target.closest('[class*="sec-captcha"]')
-          || e.target.closest('[class*="slider"]')
-          || e.target.closest('[class*="verify"]')
-          || e.target.closest('[class*="puzzle"]')) {
+          || e.target.closest('[class*="captcha"], [id*="captcha"], [class*="sec-captcha"], [class*="secsdk-captcha"]')) {
           e.preventDefault();
         }
       }, true);
@@ -274,11 +328,11 @@
           '  touch-action: auto !important;\n' +
           '  -webkit-user-drag: auto !important;\n' +
           '}\n' +
-          '[class*="captcha"]:not(input):not(textarea):not(select),\n' +
+          '[class*="captcha"] [class*="slider"]:not(input):not(textarea):not(select),\n' +
+          '[id*="captcha"] [class*="slider"]:not(input):not(textarea):not(select),\n' +
           '[class*="sec-captcha"]:not(input):not(textarea):not(select),\n' +
-          '[class*="slider"]:not(input):not(textarea):not(select),\n' +
-          '[class*="verify"]:not(input):not(textarea):not(select),\n' +
-          '[class*="puzzle"]:not(input):not(textarea):not(select) {\n' +
+          '[class*="secsdk-captcha"]:not(input):not(textarea):not(select),\n' +
+          '[class*="captcha"] [class*="puzzle"]:not(input):not(textarea):not(select) {\n' +
           '  -webkit-user-drag: none !important;\n' +
           '  user-select: none !important;\n' +
           '  -webkit-user-select: none !important;\n' +
@@ -292,7 +346,7 @@
       }
 
       window.autoScrollEnabled = false;
-      window.__tiktoknow_typing = false;
+      var toastTimeout = null;
 
       // ── 1. Bottom-Center Floating Toast Notification ─────────────────────
       function showToast(msg) {
@@ -302,37 +356,16 @@
         if (!t) {
           t = document.createElement('div');
           t.id = 'tiktok-now-toast';
-          t.style.cssText =
-            'position: fixed;' +
-            'bottom: 28px;' +
-            'left: 50%;' +
-            'transform: translateX(-50%) translateY(8px);' +
-            'opacity: 0;' +
-            'background: rgba(13, 14, 21, 0.94);' +
-            'color: #00F2FE;' +
-            'border: 1px solid rgba(255, 0, 127, 0.72);' +
-            'padding: 10px 20px;' +
-            'border-radius: 9999px;' +
-            'font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;' +
-            'font-weight: 600;' +
-            'font-size: 13px;' +
-            'z-index: 2147483647;' +
-            'box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72);' +
-            'transition: ' + (prefersReducedMotion() ? 'none' : 'opacity 0.22s ease, transform 0.22s ease') + ';' +
-            'pointer-events: none;' +
-            'white-space: nowrap;' +
-            'max-width: 86vw;' +
-            'overflow: hidden;' +
-            'text-overflow: ellipsis;';
+          t.setAttribute('role', 'status');
+          t.setAttribute('aria-live', 'polite');
           root.appendChild(t);
         }
-        t.textContent = msg;
-        t.style.opacity = '1';
-        t.style.transform = 'translateX(-50%) translateY(0)';
-        clearTimeout(window._toastTimeout);
-        window._toastTimeout = setTimeout(function () {
-          t.style.opacity = '0';
-          t.style.transform = 'translateX(-50%) translateY(8px)';
+        t.textContent = String(msg || '');
+        t.classList.add('is-visible');
+        if (toastTimeout) clearTimeout(toastTimeout);
+        toastTimeout = setTimeout(function () {
+          toastTimeout = null;
+          t.classList.remove('is-visible');
         }, 2200);
       }
       window.showToast = showToast;
@@ -380,56 +413,165 @@
           '  visibility: hidden !important;\n' +
           '}\n' +
           '/* Stage-anchored Download button (stays inside video/photo stage left of Comments) */\n' +
-          '.ttnow-media-host {\n' +
-          '  position: relative !important;\n' +
-          '}\n' +
+          'html.ttnow-hide-dl .ttnow-download-btn { display: none !important; }\n' +
+          'html[data-ttnow-appearance="graphite"] body, html[data-ttnow-appearance="graphite"] main, html[data-ttnow-appearance="graphite"] [class*="DivSideNavContainer"], html[data-ttnow-appearance="graphite"] nav { background-color: #16171a !important; }\n' +
+          'html[data-ttnow-appearance="graphite"] .ttnow-settings-panel { background: #1b1d22; border-color: #3a3f4d; }\n' +
+          'html[data-ttnow-appearance="amoled"] body, html[data-ttnow-appearance="amoled"] main, html[data-ttnow-appearance="amoled"] [class*="DivSideNavContainer"], html[data-ttnow-appearance="amoled"] nav { background-color: #000000 !important; }\n' +
+          'html[data-ttnow-appearance="amoled"] .ttnow-settings-panel { background: #050506; border-color: #2f333e; }\n' +
+          'html.ttnow-borderless .ttnow-settings-modal, html.ttnow-borderless #__tiktoknow_about { padding-top: 48px !important; }\n' +
+          '.ttnow-media-host { position: relative !important; }\n' +
           '.ttnow-download-btn {\n' +
           '  position: absolute !important;\n' +
-          '  top: 12px !important;\n' +
-          '  right: 12px !important;\n' +
-          '  z-index: 2147483646 !important;\n' +
-          '  width: 36px !important;\n' +
-          '  height: 36px !important;\n' +
-          '  min-width: 36px !important;\n' +
-          '  min-height: 36px !important;\n' +
-          '  padding: 0 !important;\n' +
-          '  margin: 0 !important;\n' +
+          '  top: var(--ttnow-dl-top, 12px) !important;\n' +
+          '  right: var(--ttnow-dl-right, 12px) !important;\n' +
+          '  z-index: 99990 !important;\n' +
+          '  width: 36px !important; height: 36px !important;\n' +
+          '  min-width: 36px !important; min-height: 36px !important;\n' +
+          '  padding: 0 !important; margin: 0 !important;\n' +
           '  border-radius: 9999px !important;\n' +
-          '  border: 1px solid rgba(255, 255, 255, 0.22) !important;\n' +
-          '  background: rgba(13, 14, 21, 0.86) !important;\n' +
+          '  border: 1px solid rgba(255, 255, 255, 0.14) !important;\n' +
+          '  background: rgba(15, 17, 25, 0.86) !important;\n' +
           '  color: #f4f5f8 !important;\n' +
-          '  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45) !important;\n' +
-          '  display: inline-flex !important;\n' +
-          '  align-items: center !important;\n' +
-          '  justify-content: center !important;\n' +
-          '  cursor: pointer !important;\n' +
-          '  opacity: 0.9 !important;\n' +
-          '  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease, transform 100ms ease !important;\n' +
+          '  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.36) !important;\n' +
+          '  display: inline-flex !important; align-items: center !important; justify-content: center !important;\n' +
+          '  cursor: pointer !important; opacity: 0.94 !important;\n' +
+          '  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), border-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), opacity 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 110ms cubic-bezier(0.23, 1, 0.32, 1) !important;\n' +
           '  pointer-events: auto !important;\n' +
           '}\n' +
-          '.ttnow-download-btn--shifted {\n' +
-          '  right: 56px !important;\n' +
+          '@media (hover: hover) and (pointer: fine) {\n' +
+          '  .ttnow-download-btn:hover { background: #1d2130 !important; border-color: #00d4e0 !important; color: #00f2fe !important; opacity: 1 !important; }\n' +
           '}\n' +
-          '.ttnow-download-btn:hover {\n' +
-          '  background: rgba(24, 27, 40, 0.96) !important;\n' +
-          '  border-color: rgba(0, 242, 254, 0.65) !important;\n' +
-          '  color: #00f2fe !important;\n' +
-          '  opacity: 1 !important;\n' +
+          '.ttnow-download-btn:active { transform: scale(0.95) !important; }\n' +
+          '.ttnow-download-btn:focus-visible { outline: 2px solid #00f2fe !important; outline-offset: 2px !important; }\n' +
+          '/* Unified Toast Notification */\n' +
+          '#tiktok-now-toast {\n' +
+          '  position: fixed; bottom: 28px; left: 50%;\n' +
+          '  transform: translateX(-50%) translateY(100%);\n' +
+          '  opacity: 0; pointer-events: none;\n' +
+          '  background: rgba(18, 20, 30, 0.96); color: #f4f5f8;\n' +
+          '  border: 1px solid #3d445e; border-radius: 10px;\n' +
+          '  padding: 9px 16px;\n' +
+          '  font: 600 13px/1.35 "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;\n' +
+          '  z-index: 2147483647;\n' +
+          '  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);\n' +
+          '  transition: opacity 160ms cubic-bezier(0.23, 1, 0.32, 1), transform 160ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '  max-width: min(86%, 560px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\n' +
           '}\n' +
-          '.ttnow-download-btn:active {\n' +
-          '  transform: scale(0.95) !important;\n' +
+          '#tiktok-now-toast.is-visible {\n' +
+          '  opacity: 1; transform: translateX(-50%) translateY(0);\n' +
+          '  transition: opacity 220ms cubic-bezier(0.23, 1, 0.32, 1), transform 220ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
           '}\n' +
-          '.ttnow-download-btn:focus-visible {\n' +
-          '  outline: 2px solid #00f2fe !important;\n' +
-          '  outline-offset: 2px !important;\n' +
+          '@starting-style { #tiktok-now-toast.is-visible { opacity: 0; transform: translateX(-50%) translateY(100%); } }\n' +
+          '/* Borderless Titlebar Overlay */\n' +
+          '#ttnow-titlebar-overlay {\n' +
+          '  position: fixed; inset: 0 0 auto 0; height: 32px; z-index: 2147483647;\n' +
+          '  display: flex; align-items: stretch; justify-content: flex-end; pointer-events: none;\n' +
           '}\n' +
+          '.ttnow-titlebar-drag { flex: 1 1 auto; height: 24px; pointer-events: auto; }\n' +
+          '.ttnow-titlebar-drag[data-electron-drag="1"] { -webkit-app-region: drag; }\n' +
+          '.ttnow-titlebar-controls {\n' +
+          '  display: inline-flex; height: 32px; pointer-events: auto; -webkit-app-region: no-drag;\n' +
+          '  background: rgba(18, 20, 30, 0.90); border-left: 1px solid rgba(255, 255, 255, 0.14);\n' +
+          '  border-bottom: 1px solid rgba(255, 255, 255, 0.14); border-bottom-left-radius: 10px;\n' +
+          '  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3); overflow: hidden;\n' +
+          '}\n' +
+          '#ttnow-titlebar-overlay[data-theme="light"] .ttnow-titlebar-controls {\n' +
+          '  background: rgba(248, 249, 251, 0.94); border-color: rgba(0, 0, 0, 0.14);\n' +
+          '}\n' +
+          '.ttnow-titlebar-btn {\n' +
+          '  width: 44px; height: 32px; padding: 0; margin: 0; border: 0; background: transparent;\n' +
+          '  color: #f4f5f8; display: inline-flex; align-items: center; justify-content: center;\n' +
+          '  cursor: pointer; transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '}\n' +
+          '#ttnow-titlebar-overlay[data-theme="light"] .ttnow-titlebar-btn { color: #141417; }\n' +
+          '@media (hover: hover) and (pointer: fine) {\n' +
+          '  .ttnow-titlebar-btn:hover { background: rgba(255, 255, 255, 0.14); }\n' +
+          '  #ttnow-titlebar-overlay[data-theme="light"] .ttnow-titlebar-btn:hover { background: rgba(0, 0, 0, 0.08); }\n' +
+          '  .ttnow-titlebar-btn--close:hover { background: #e11d48 !important; color: #fff !important; }\n' +
+          '}\n' +
+          '.ttnow-titlebar-btn:active { background: rgba(255, 255, 255, 0.22); }\n' +
+          '#ttnow-titlebar-overlay[data-theme="light"] .ttnow-titlebar-btn:active { background: rgba(0, 0, 0, 0.14); }\n' +
+          '.ttnow-titlebar-btn--close:active { background: #be123c !important; color: #fff !important; }\n' +
+          '.ttnow-titlebar-btn:focus-visible { outline: 2px solid #00f2fe; outline-offset: -2px; }\n' +
+          '/* Settings Modal (sits below #ttnow-titlebar-overlay so window controls stay usable) */\n' +
+          '.ttnow-settings-modal {\n' +
+          '  position: fixed; inset: 0; z-index: 2147483646; padding: 20px;\n' +
+          '  display: flex; align-items: center; justify-content: center;\n' +
+          '  background: rgba(8, 9, 15, 0.78);\n' +
+          '  font-family: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;\n' +
+          '}\n' +
+          '.ttnow-settings-modal[data-no-blur="1"] { background: rgba(8, 9, 15, 0.92); }\n' +
+          '.ttnow-settings-modal:not([data-no-blur="1"]) { backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }\n' +
+          '.ttnow-settings-panel {\n' +
+          '  width: min(500px, 100%); max-height: min(86dvh, 720px); overflow-y: auto;\n' +
+          '  border-radius: 14px; border: 1px solid #2a2f42; background: #12141e; color: #f4f5f8;\n' +
+          '  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.62); padding: 18px 20px 20px;\n' +
+          '  display: flex; flex-direction: column; gap: 14px;\n' +
+          '}\n' +
+          '.ttnow-settings-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n' +
+          '.ttnow-settings-title { margin: 0; font-size: 17px; font-weight: 700; color: #f4f5f8; letter-spacing: -0.015em; }\n' +
+          '.ttnow-settings-close {\n' +
+          '  width: 30px; height: 30px; border-radius: 8px; border: 1px solid #2a2f42;\n' +
+          '  background: #1d2130; color: #f4f5f8; cursor: pointer; display: inline-flex;\n' +
+          '  align-items: center; justify-content: center; padding: 0;\n' +
+          '  transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1), transform 100ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '}\n' +
+          '.ttnow-settings-close:active, .ttnow-settings-btn:active { transform: scale(0.97); }\n' +
+          '.ttnow-settings-section { display: flex; flex-direction: column; gap: 10px; padding-top: 12px; border-top: 1px solid #2a2f42; }\n' +
+          '.ttnow-settings-section-title { margin: 0; font-size: 12px; font-weight: 600; color: #9ea6bd; }\n' +
+          '.ttnow-settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }\n' +
+          '.ttnow-settings-row-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }\n' +
+          '.ttnow-settings-label { font-size: 13px; font-weight: 500; color: #f4f5f8; }\n' +
+          '.ttnow-settings-desc { font-size: 12px; color: #8c95ae; line-height: 1.35; }\n' +
+          '.ttnow-settings-toggle {\n' +
+          '  position: relative; flex: 0 0 40px; width: 40px; height: 22px; appearance: none;\n' +
+          '  border-radius: 9999px; border: 1px solid #3d445e; background: #1d2130; cursor: pointer;\n' +
+          '  transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1), border-color 160ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '}\n' +
+          '.ttnow-settings-toggle::after {\n' +
+          '  content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;\n' +
+          '  border-radius: 9999px; background: #f4f5f8;\n' +
+          '  transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '}\n' +
+          '.ttnow-settings-toggle:checked { background: #00d4e0; border-color: #00d4e0; }\n' +
+          '.ttnow-settings-toggle:checked::after { background: #071014; transform: translateX(18px); }\n' +
+          '.ttnow-settings-select {\n' +
+          '  height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid #3d445e;\n' +
+          '  background: #1d2130; color: #f4f5f8; font: 500 12.5px/1 inherit; cursor: pointer;\n' +
+          '}\n' +
+          '.ttnow-settings-btn {\n' +
+          '  height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid #3d445e;\n' +
+          '  background: #1d2130; color: #f4f5f8; font: 600 12.5px/1 inherit; cursor: pointer;\n' +
+          '  white-space: nowrap; transition: background-color 120ms cubic-bezier(0.23, 1, 0.32, 1), transform 100ms cubic-bezier(0.23, 1, 0.32, 1);\n' +
+          '}\n' +
+          '.ttnow-settings-btn--primary { background: #00d4e0; border-color: #00d4e0; color: #071014; }\n' +
+          '.ttnow-settings-btn:disabled { opacity: 0.5; cursor: not-allowed; }\n' +
+          '@media (hover: hover) and (pointer: fine) {\n' +
+          '  .ttnow-settings-close:hover, .ttnow-settings-btn:hover:not(:disabled) { background: #262b3e; }\n' +
+          '  .ttnow-settings-btn--primary:hover:not(:disabled) { background: #00b8c4; }\n' +
+          '}\n' +
+          '.ttnow-settings-close:focus-visible, .ttnow-settings-toggle:focus-visible, .ttnow-settings-select:focus-visible, .ttnow-settings-btn:focus-visible {\n' +
+          '  outline: 2px solid #00f2fe; outline-offset: 2px;\n' +
+          '}\n' +
+          '.ttnow-audio-status { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px; border: 1px solid #2a2f42; background: #0d0e15; }\n' +
+          '.ttnow-audio-label { flex: 0 0 132px; font-size: 12px; font-variant-numeric: tabular-nums; color: #9ea6bd; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }\n' +
+          '.ttnow-audio-meter { flex: 1 1 auto; height: 6px; border-radius: 9999px; background: #1d2130; overflow: hidden; }\n' +
+          '.ttnow-audio-fill { width: 100%; height: 100%; border-radius: 9999px; background: #34d399; transform-origin: left center; transform: scaleX(0); transition: transform 120ms linear; }\n' +
+          '.ttnow-zoom-controls { display: inline-flex; align-items: center; gap: 6px; }\n' +
+          '.ttnow-zoom-val { min-width: 44px; text-align: center; font-size: 12.5px; font-variant-numeric: tabular-nums; color: #f4f5f8; }\n' +
+          '.ttnow-settings-update-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2f42; background: #0d0e15; font-size: 12px; color: #9ea6bd; }\n' +
+          '.ttnow-settings-update-box[hidden], .ttnow-settings-row[hidden] { display: none; }\n' +
+          '.ttnow-settings-update-notes { margin: 0; white-space: pre-wrap; color: #f4f5f8; line-height: 1.4; }\n' +
+          '.ttnow-settings-update-actions { display: flex; flex-wrap: wrap; gap: 8px; }\n' +
+          '.ttnow-shortcuts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; font-size: 12px; color: #8c95ae; }\n' +
+          '.ttnow-shortcuts-grid code { color: #f4f5f8; background: #1d2130; border: 1px solid #2a2f42; border-radius: 4px; padding: 1px 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; }\n' +
           '@media (prefers-reduced-motion: reduce) {\n' +
-          '  .ttnow-download-btn { transition: none !important; }\n' +
-          '  .ttnow-download-btn:active { transform: none !important; }\n' +
+          '  .ttnow-download-btn, #tiktok-now-toast, .ttnow-titlebar-btn, .ttnow-settings-close, .ttnow-settings-toggle, .ttnow-settings-toggle::after, .ttnow-settings-btn, .ttnow-audio-fill { transition: none !important; }\n' +
+          '  .ttnow-download-btn:active, .ttnow-settings-close:active, .ttnow-settings-btn:active { transform: none !important; }\n' +
           '}\n' +
           '::-webkit-scrollbar { width: 8px; height: 8px; }\n' +
           '::-webkit-scrollbar-track { background: #0d0e15; }\n' +
-          '::-webkit-scrollbar-thumb { background: #00F2FE; border-radius: 4px; }\n';
+          '::-webkit-scrollbar-thumb { background: #3d445e; border-radius: 4px; }\n';
         styleParent.appendChild(style);
       }
 
@@ -451,7 +593,7 @@
 
       // Capture selectstart + dblclick selection cleanup for clean double-click-to-like
       var PLAYER_SEL = 'video, [class*="DivPlayerContainer"], [class*="DivVideoWrapper"], [class*="DivBasicPlayerWrapper"], [data-e2e="feed-video"]';
-      var TEXT_EXEMPT_SEL = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [data-e2e*="comment"], [data-e2e*="desc"], [class*="Comment"], [class*="Caption"], [class*="Description"], [class*="Message"]';
+      var TEXT_EXEMPT_SEL = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [data-e2e*="comment"], [data-e2e*="desc"], [class*="Comment"], [class*="Caption"], [class*="Description"], [class*="Message"], [class*="VideoDesc"]';
 
       document.addEventListener('selectstart', function (e) {
         if (window.__tiktoknow_is_dm()) return;
@@ -499,14 +641,13 @@
         return best;
       }
 
-      window.scrollFeedBy = function (deltaY) {
-        var behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+      window.scrollFeedBy = function (deltaY, behaviorOverride) {
+        var behavior = behaviorOverride || 'auto';
         var container = findScrollContainer();
         if (container && typeof container.scrollBy === 'function') {
           var before = container.scrollTop;
           container.scrollBy({ top: deltaY, behavior: behavior });
-          if (container.scrollHeight > container.clientHeight + 20) return;
-          if (container.scrollTop !== before) return;
+          if (container.scrollTop !== before || behavior === 'smooth') return;
         }
         window.scrollBy({ top: deltaY, behavior: behavior });
       };
@@ -520,9 +661,7 @@
       var _wasMutedBeforeHide = false;
       var _mutedByHide = false;
       var _playingAudios = [];
-      var _userTouchedAudio = false;
       var _startupGraceUntil = Date.now() + 60000;
-      var _programmaticAudio = false;
 
       function isDarkSurface(color) {
         var m = color && color.match(/^rgb\((\d+), (\d+), (\d+)\)$/);
@@ -617,52 +756,126 @@
         }, true);
       });
 
-      function maybeStartupUnmute(v) {
-        if (!v || _mutedByHide || document.hidden) return;
-        if (_userTouchedAudio || v.dataset.ttnowUserAudio === '1') return;
-        if (Date.now() > _startupGraceUntil && v.dataset.ttnowAudioInitialized === '1') return;
-        v.dataset.ttnowAudioInitialized = '1';
-        _programmaticAudio = true;
+      function setVideoMutedSynced(v, muted) {
+        if (!v) return;
+        state.volumeGuardSuppressed = true;
+        state.ignoreVolumeChangeUntil = Date.now() + 250;
         try {
-          if (v.muted) v.muted = false;
-          if (Math.abs((v.volume || 0) - 0.5) > 0.01 && v.volume === 1) {
-            v.volume = 0.5;
-          } else if (v.volume === 0) {
-            v.volume = 0.5;
-          }
+          if (v.muted !== muted) v.muted = muted;
         } finally {
-          setTimeout(function () { _programmaticAudio = false; }, 0);
+          state.volumeGuardSuppressed = false;
         }
       }
 
-      window.__tiktoknowStartupTick = function () {
-        maybeStartupUnmute(activeVideo || document.querySelector('video'));
-      };
+      function setVideoVolumeSynced(v, vol) {
+        if (!v) return;
+        state.volumeGuardSuppressed = true;
+        state.ignoreVolumeChangeUntil = Date.now() + 250;
+        try {
+          v.volume = vol;
+        } finally {
+          state.volumeGuardSuppressed = false;
+        }
+      }
+
+      function isVideoActivelyOnScreen(video) {
+        if (!video || !video.isConnected) return false;
+        try {
+          var cs = getComputedStyle(video);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return false;
+        } catch (_) {}
+        var r = video.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        var vw = window.innerWidth || 1280;
+        var vh = window.innerHeight || 720;
+        var visW = Math.max(0, Math.min(r.right, vw) - Math.max(r.left, 0));
+        var visH = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0));
+        var visArea = visW * visH;
+        var totalArea = r.width * r.height;
+        return visH >= 180 || (totalArea > 0 && visArea / totalArea >= 0.35);
+      }
+
+      function findActiveOnScreenVideo() {
+        var vids = document.querySelectorAll('video');
+        var best = null;
+        var bestArea = 0;
+        for (var i = 0; i < vids.length; i++) {
+          var v = vids[i];
+          if (v.paused || !isVideoActivelyOnScreen(v)) continue;
+          var r = v.getBoundingClientRect();
+          var area = r.width * r.height;
+          if (area > bestArea) {
+            bestArea = area;
+            best = v;
+          }
+        }
+        return best;
+      }
+
+      function shouldKeepVideoMuted(v) {
+        if (state.settings.muteAppAudio) return true;
+        if (state.userAudioPreference === 'muted') return true;
+        if (state.settings.muteVideosByDefault && state.userAudioPreference !== 'unmuted') return true;
+        if (v && v.dataset && v.dataset.ttnowUserMuted === '1') return true;
+        return false;
+      }
+
+      function resetVideoAudioOnSourceChange(v) {
+        if (!v || !v.dataset) return;
+        var curSrc = v.currentSrc || v.src || '';
+        if (curSrc && v.dataset.ttnowAudioSrc !== curSrc) {
+          v.dataset.ttnowAudioSrc = curSrc;
+          delete v.dataset.ttnowAudioInitialized;
+          delete v.dataset.ttnowUserMuted;
+          delete v.dataset.ttnowUserPaused;
+        }
+      }
+
+      function maybeStartupUnmute(v) {
+        if (!v || _mutedByHide || document.hidden || window.__tiktoknow_is_dm()) return;
+        resetVideoAudioOnSourceChange(v);
+        if (!isVideoActivelyOnScreen(v)) return;
+        if (v.dataset && v.dataset.ttnowUserAudio === '1') return;
+        if (shouldKeepVideoMuted(v)) {
+          setVideoMutedSynced(v, true);
+          return;
+        }
+        if (Date.now() > _startupGraceUntil && v.dataset.ttnowAudioInitialized === '1') return;
+        v.dataset.ttnowAudioInitialized = '1';
+        if (v.muted) setVideoMutedSynced(v, false);
+        if ((v.volume || 0) <= 0.005) setVideoVolumeSynced(v, 0.5);
+      }
 
       window.__tiktoknowActiveVideo = function () {
-        if (activeVideo && activeVideo.isConnected) return activeVideo;
-        var playing = Array.from(document.querySelectorAll('video')).find(function (v) { return !v.paused; });
-        return playing || document.querySelector('video') || null;
+        if (activeVideo && activeVideo.isConnected && !activeVideo.paused && isVideoActivelyOnScreen(activeVideo)) {
+          return activeVideo;
+        }
+        return findActiveOnScreenVideo();
+      };
+
+      window.__tiktoknowCompactMemory = function () {
+        try {
+          _ttnowItemCache.clear();
+        } catch (_) {}
       };
 
       window.__tiktoknowEnsureForegroundAudio = function () {
         try {
-          if (!isWindowForeground()) return 'hidden';
+          if (!isWindowForeground() || window.__tiktoknow_is_dm()) return 'hidden';
           var v = window.__tiktoknowActiveVideo();
           if (!v) return 'no-video';
           if (_mutedByHide) {
-            _programmaticAudio = true;
-            try { v.muted = _wasMutedBeforeHide; } finally { _programmaticAudio = false; }
+            setVideoMutedSynced(v, shouldKeepVideoMuted(v) ? true : _wasMutedBeforeHide);
             _mutedByHide = false;
           }
-          if (!_userTouchedAudio && v.dataset.ttnowUserAudio !== '1' && !v.paused && v.muted) {
-            _programmaticAudio = true;
-            try {
-              v.muted = false;
-              if (v.volume <= 0.005) v.volume = 0.5;
-            } finally {
-              _programmaticAudio = false;
-            }
+          if (shouldKeepVideoMuted(v)) {
+            if (!v.muted) setVideoMutedSynced(v, true);
+            return 'muted';
+          }
+          if (v.dataset.ttnowUserAudio === '1' && (v.volume || 0) <= 0.005) return 'zero-volume';
+          if (!v.paused && v.muted) {
+            setVideoMutedSynced(v, false);
+            if ((v.volume || 0) <= 0.005) setVideoVolumeSynced(v, 0.5);
             return 'unmuted';
           }
           return 'ok';
@@ -671,10 +884,18 @@
         }
       };
 
+      function isMultiColumnGridRoute() {
+        var p = location.pathname || '/';
+        if (/\/(?:video|photo)\/\d+/.test(p)) return false;
+        return p.indexOf('/search') === 0 || p.indexOf('/explore') === 0 || /^\/@[^/]+\/?$/.test(p);
+      }
+
       var observer = new IntersectionObserver(function (entries) {
         entries.forEach(function (entry) {
           var vid = entry.target;
           if (entry.isIntersecting && entry.intersectionRatio >= 0.5) {
+            if (window.__tiktoknow_is_dm() || document.hidden || state.settingsModal || isMultiColumnGridRoute()) return;
+            if (vid.dataset && vid.dataset.ttnowUserPaused === '1') return;
             if (activeVideo && activeVideo !== vid) {
               activeVideo.pause();
             }
@@ -682,7 +903,7 @@
             activeVideo = vid;
             _intendedPlaying = true;
             maybeStartupUnmute(vid);
-          } else if (!entry.isIntersecting && activeVideo === vid) {
+          } else if (activeVideo === vid) {
             vid.pause();
             activeVideo = null;
             _intendedPlaying = false;
@@ -693,28 +914,100 @@
       function setupVideoListeners(v) {
         if (!(v instanceof HTMLVideoElement)) return;
         mountGuardMark(v, false);
-        observer.observe(v);
+        if (!v.dataset.ttnowObserved) {
+          v.dataset.ttnowObserved = '1';
+          observer.observe(v);
+        }
         if (!v.dataset.hasEndedListener) {
           v.dataset.hasEndedListener = 'true';
           v.addEventListener('ended', function () {
-            if (window.autoScrollEnabled && !window.__tiktoknow_is_dm()) {
-              window.scrollFeedBy(window.innerHeight * 0.85);
+            if (window.autoScrollEnabled && !window.__tiktoknow_is_dm() && !state.settingsModal) {
+              window.scrollFeedBy(window.innerHeight * 0.85, 'auto');
             }
           });
           v.addEventListener('play', function () {
-            activeVideo = v;
-            maybeStartupUnmute(v);
+            if (isVideoActivelyOnScreen(v)) {
+              activeVideo = v;
+              delete v.dataset.ttnowUserPaused;
+              maybeStartupUnmute(v);
+            }
           });
           v.addEventListener('volumechange', function () {
-            if (!_programmaticAudio && !_mutedByHide && !document.hidden) {
-              _userTouchedAudio = true;
+            if (state.volumeGuardSuppressed || Date.now() < state.ignoreVolumeChangeUntil) return;
+            if (_mutedByHide || document.hidden) return;
+            var autoTs = Number(v.dataset.ttnowAutoNativeSyncAt || 0);
+            if (autoTs && Date.now() - autoTs < 500) return;
+            var nativeTs = Number(v.dataset.ttnowNativeToggleAt || 0);
+            if (nativeTs && Date.now() - nativeTs < 500) {
               v.dataset.ttnowUserAudio = '1';
+              if (v.muted || (v.volume || 0) <= 0.005) {
+                v.dataset.ttnowUserMuted = '1';
+                state.userAudioPreference = 'muted';
+              } else {
+                delete v.dataset.ttnowUserMuted;
+                state.userAudioPreference = 'unmuted';
+              }
+            } else if ((v.volume || 0) > 0.005 && !v.muted && !state.settings.muteAppAudio) {
+              delete v.dataset.ttnowUserMuted;
             }
           });
         }
       }
 
+      function stampNativeAudioInteraction(target) {
+        try {
+          var ctrl = target && target.closest ? target.closest('button, [role="button"], input[type="range"], [role="slider"]') : null;
+          if (!ctrl || ctrl.closest('.ttnow-settings-modal, .ttnow-download-btn')) return;
+          var label = String(ctrl.getAttribute('aria-label') || ctrl.getAttribute('title') || '').toLowerCase();
+          var isSlider = ctrl.tagName === 'INPUT' || ctrl.getAttribute('role') === 'slider';
+          if (isSlider || /(?:mute|unmute|volume|audio|sound)/i.test(label)) {
+            state.ignoreVolumeChangeUntil = 0;
+            var now = String(Date.now());
+            document.querySelectorAll('video').forEach(function (v) {
+              if (isVideoActivelyOnScreen(v)) v.dataset.ttnowNativeToggleAt = now;
+            });
+          }
+        } catch (_) {}
+      }
+
+      document.addEventListener('pointerdown', function (e) {
+        stampNativeAudioInteraction(e.target);
+      }, true);
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') stampNativeAudioInteraction(e.target);
+      }, true);
+
       // ── 5. Stage-Anchored Top-Right Download Button ──────────────────────
+      function removeAllStageButtons() {
+        var btns = document.querySelectorAll('.ttnow-download-btn');
+        for (var i = 0; i < btns.length; i++) {
+          var st = btns[i].parentElement;
+          btns[i].remove();
+          if (st) {
+            st.removeAttribute('data-ttnow-stage-host');
+            st.classList.remove('ttnow-media-host');
+          }
+        }
+      }
+
+      function pickVisibleImageInStage(stage) {
+        if (!stage) return null;
+        var imgs = stage.querySelectorAll('img');
+        var sr = stage.getBoundingClientRect();
+        var scx = sr.left + sr.width / 2;
+        var best = null;
+        var bestDist = Infinity;
+        for (var i = 0; i < imgs.length; i++) {
+          if (!isPostImage(imgs[i])) continue;
+          var r = imgs[i].getBoundingClientRect();
+          var dist = Math.abs((r.left + r.width / 2) - scx);
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = imgs[i];
+          }
+        }
+        return best;
+      }
       function isPostVideo(video) {
         if (!(video instanceof HTMLVideoElement) || !video.isConnected) return false;
         if (video.closest('.ttnow-download-btn, #tiktok-now-toast, #__tiktoknow_about')) return false;
@@ -763,11 +1056,7 @@
             return stage;
           }
           if (visOk) {
-            if (stage.matches('[class*="DivVideoWrapper"], [class*="DivBasicPlayerWrapper"]')) {
-              fallback = stage;
-            } else if (!fallback) {
-              fallback = stage;
-            }
+            fallback = stage;
           }
           var parent = stage.parentElement;
           if (!parent || parent.matches('body, html, main, article')) break;
@@ -847,22 +1136,40 @@
         return fallback;
       }
 
-      function hasTopRightNativeButton(stage, stageRect) {
+      function positionStageDownloadButton(stage, btn, stageRect) {
         var sr = stageRect || stage.getBoundingClientRect();
-        if (sr.width <= 0 || sr.height <= 0) return false;
+        if (sr.width <= 0 || sr.height <= 0) return;
+        var topPx = 12;
+        if (document.documentElement && document.documentElement.classList.contains('ttnow-borderless')) {
+          var controls = document.querySelector('#ttnow-titlebar-overlay .ttnow-titlebar-controls');
+          if (controls && typeof controls.getBoundingClientRect === 'function') {
+            var cr = controls.getBoundingClientRect();
+            if (cr.width > 0 && cr.height > 0 && sr.right > cr.left - 12 && sr.top < cr.bottom + 12) {
+              topPx = Math.max(12, Math.round(cr.bottom - sr.top + 12));
+            }
+          }
+        }
+        var rightPx = 12;
+        var minLeft = Infinity;
         var btns = stage.querySelectorAll('button, [role="button"], [class*="DivMediaCardOverlayTopActions"] > *');
         for (var i = 0; i < btns.length; i++) {
           var el = btns[i];
-          if (el.closest('.ttnow-download-btn')) continue;
-          if (el.matches('[data-e2e="arrow-next"], [data-e2e="arrow-prev"]')) continue;
-          if (getComputedStyle(el).visibility === 'hidden') continue;
+          if (el === btn || (el.closest && el.closest('.ttnow-download-btn'))) continue;
+          if (el.matches && el.matches('[data-e2e="arrow-next"], [data-e2e="arrow-prev"]')) continue;
+          try { if (getComputedStyle(el).visibility === 'hidden') continue; } catch (_) {}
           var r = el.getBoundingClientRect();
           if (r.width > 0 && r.width <= 120 && r.height > 0 && r.height <= 80 &&
-              r.right >= sr.right - 64 && r.top <= sr.top + 64) {
-            return true;
+              r.right >= sr.right - 96 && r.top <= sr.top + topPx + 48 && r.bottom >= sr.top + topPx - 8) {
+            if (r.left < minLeft) minLeft = r.left;
           }
         }
-        return false;
+        if (minLeft < Infinity) {
+          rightPx = Math.max(12, Math.round(sr.right - minLeft + 8));
+        }
+        if (btn.style && typeof btn.style.setProperty === 'function') {
+          btn.style.setProperty('--ttnow-dl-top', topPx + 'px');
+          btn.style.setProperty('--ttnow-dl-right', rightPx + 'px');
+        }
       }
 
       var _stageTargetMedia = new WeakMap();
@@ -884,6 +1191,18 @@
             break;
           }
         }
+        // Remove any nested stage buttons inside this outer stage so buttons never double-stack.
+        var nestedBtns = stage.querySelectorAll('.ttnow-download-btn');
+        for (var n = 0; n < nestedBtns.length; n++) {
+          if (nestedBtns[n] !== btn && nestedBtns[n].parentElement !== stage) {
+            var nestedHost = nestedBtns[n].parentElement;
+            nestedBtns[n].remove();
+            if (nestedHost) {
+              nestedHost.removeAttribute('data-ttnow-stage-host');
+              nestedHost.classList.remove('ttnow-media-host');
+            }
+          }
+        }
         if (!btn) {
           btn = document.createElement('button');
           btn.type = 'button';
@@ -899,12 +1218,19 @@
           });
           stage.appendChild(btn);
         }
-        btn.classList.toggle('ttnow-download-btn--shifted', hasTopRightNativeButton(stage, sr));
+        positionStageDownloadButton(stage, btn, sr);
         _stageTargetMedia.set(btn, { stage: stage, media: targetMedia });
       }
 
       function scanStageButtons() {
-        if (!isTikTokPage || window.__tiktoknow_is_dm()) return;
+        if (!isTikTokPage) return;
+        if (state.settings.borderlessTitlebar && document.body && !document.getElementById('ttnow-titlebar-overlay')) {
+          syncTitlebarOverlay();
+        }
+        if (window.__tiktoknow_is_dm() || !state.settings.showDownloadButton) {
+          removeAllStageButtons();
+          return;
+        }
         var videos = document.querySelectorAll('video');
         for (var i = 0; i < videos.length; i++) {
           setupVideoListeners(videos[i]);
@@ -917,16 +1243,25 @@
           if (im.closest('header, nav, [class*="Comment"], [class*="SideNav"], [class*="Avatar"], [data-e2e*="avatar"], .ttnow-media-host, [data-ttnow-stage-host="1"]')) continue;
           if (!im.closest('main, [role="dialog"], [class*="DivBrowserModeContainer"]')) continue;
           var iStage = findImageStageHost(im);
-          if (iStage) mountStageDownloadButton(iStage, im);
+          if (iStage) mountStageDownloadButton(iStage, pickVisibleImageInStage(iStage) || im);
         }
         var existingBtns = document.querySelectorAll('.ttnow-download-btn');
         for (var k = 0; k < existingBtns.length; k++) {
           var btn = existingBtns[k];
           var st = btn.parentElement;
-          if (!st || !st.isConnected || !st.querySelector('video, img')) {
+          var sr = st && st.isConnected ? st.getBoundingClientRect() : null;
+          if (!st || !st.isConnected || !st.querySelector('video, img') || !sr || sr.width < 180 || sr.height < 150) {
             btn.remove();
-            if (st && st.getAttribute('data-ttnow-stage-host') === '1') {
+            if (st) {
               st.removeAttribute('data-ttnow-stage-host');
+              st.classList.remove('ttnow-media-host');
+            }
+          } else {
+            positionStageDownloadButton(st, btn, sr);
+            var meta = _stageTargetMedia.get(btn);
+            if (meta && meta.media instanceof HTMLImageElement) {
+              var activeImg = pickVisibleImageInStage(st);
+              if (activeImg) _stageTargetMedia.set(btn, { stage: st, media: activeImg });
             }
           }
         }
@@ -1234,7 +1569,6 @@
           payloadJson = extractSeedFromDom(container, targetMedia, detectedUrl, id) || '';
         }
 
-        var itemIndex = null;
         var itemHint = '';
         if (targetMedia instanceof HTMLImageElement) {
           itemHint = targetMedia.currentSrc || targetMedia.src || '';
@@ -1250,9 +1584,8 @@
           await nativeInvoke('open_downloader_window', {
             url: detectedUrl || null,
             payloadJson: payloadJson || null,
-            itemIndex: itemIndex,
-            itemHint: itemHint || null,
-            theme: 'dark'
+            itemIndex: null,
+            itemHint: itemHint || null
           });
           return true;
         } catch (err) {
@@ -1267,7 +1600,17 @@
 
       async function probePostForDownloader(requestId, targetUrl) {
         if (!requestId || !getInvoke()) return false;
-        var id = videoIdFromUrl(targetUrl);
+        var safeUrl = '';
+        if (targetUrl) {
+          try {
+            var parsedTarget = new URL(String(targetUrl));
+            var host = parsedTarget.hostname.toLowerCase();
+            if (parsedTarget.protocol === 'https:' && (host === 'tiktok.com' || host.endsWith('.tiktok.com'))) {
+              safeUrl = parsedTarget.href;
+            }
+          } catch (_) {}
+        }
+        var id = videoIdFromUrl(safeUrl);
         var payloadJson = getCachedTikTokItem(id) || extractFromRehydration(id) || '';
         if (!payloadJson && id && typeof window.fetch === 'function') {
           try {
@@ -1275,15 +1618,17 @@
               credentials: 'include'
             });
             if (apiRes.ok) {
-              var txt = await apiRes.text();
-              ingestTikTokJsonText(txt);
-              payloadJson = getCachedTikTokItem(id) || txt;
+              var txt = (await apiRes.text()).trim();
+              if (txt.charAt(0) === '{' || txt.charAt(0) === '[') {
+                ingestTikTokJsonText(txt);
+                payloadJson = getCachedTikTokItem(id) || txt;
+              }
             }
           } catch (_) {}
         }
-        if (!payloadJson && /^https?:\/\//i.test(targetUrl || '') && typeof window.fetch === 'function') {
+        if (!payloadJson && safeUrl && typeof window.fetch === 'function') {
           try {
-            var pageRes = await window.fetch(targetUrl, { credentials: 'include' });
+            var pageRes = await window.fetch(safeUrl, { credentials: 'include' });
             if (pageRes.ok) payloadJson = await pageRes.text();
           } catch (_) {}
         }
@@ -1298,13 +1643,12 @@
         }
       }
 
-      window.probePostForDownloader = probePostForDownloader;
       window.__tiktoknowTools = {
         openDownloader: openNativeDownloader,
         probePostForDownloader: probePostForDownloader
       };
 
-      // ── Download Button Pointer Isolation (No preventDefault on pointerdown!) ──
+      // ── Download Button Pointer Isolation (Triggers on click only!) ──────
       function downloadButtonFromEvent(target, x, y) {
         if (target && target.closest) {
           var direct = target.closest('.ttnow-download-btn');
@@ -1313,45 +1657,39 @@
         if (typeof document.elementsFromPoint === 'function' && Number.isFinite(x) && Number.isFinite(y)) {
           var els = document.elementsFromPoint(x, y);
           for (var i = 0; i < els.length; i++) {
-            var b = els[i].closest && els[i].closest('.ttnow-download-btn');
+            var el = els[i];
+            if (!el) continue;
+            var b = el.closest && el.closest('.ttnow-download-btn');
             if (b) return b;
+            if ((el.closest && el.closest('#ttnow-titlebar-overlay, .ttnow-settings-modal, #__tiktoknow_about'))
+              || (el.matches && el.matches('[role="dialog"]'))) {
+              return null;
+            }
           }
         }
         return null;
       }
 
-      var _activeDownloadPress = null;
+      var _activeDownloadPressId = null;
       var _activeDownloadMouse = false;
-      var _swallowDownloadClickAt = 0;
 
       window.addEventListener('pointerdown', function (e) {
         var btn = downloadButtonFromEvent(e.target, e.clientX, e.clientY);
         if (!btn) return;
+        markUserActive();
         if (e.button !== 0 && e.pointerType === 'mouse') return;
         e.stopPropagation();
         e.stopImmediatePropagation();
-        _activeDownloadPress = { btn: btn, pointerId: e.pointerId };
+        _activeDownloadPressId = e.pointerId;
       }, true);
 
       window.addEventListener('pointerup', function (e) {
-        var press = _activeDownloadPress;
-        _activeDownloadPress = null;
-        if (!press || e.pointerId !== press.pointerId) return;
+        var wasPress = _activeDownloadPressId !== null && e.pointerId === _activeDownloadPressId;
+        if (wasPress) _activeDownloadPressId = null;
+        if (!wasPress && !downloadButtonFromEvent(e.target, e.clientX, e.clientY)) return;
         if (e.button !== 0 && e.pointerType === 'mouse') return;
         e.stopPropagation();
         e.stopImmediatePropagation();
-        var rel = downloadButtonFromEvent(e.target, e.clientX, e.clientY);
-        var rect = press.btn.getBoundingClientRect();
-        var near = e.clientX >= rect.left - 12 && e.clientX <= rect.right + 12 && e.clientY >= rect.top - 12 && e.clientY <= rect.bottom + 12;
-        if (rel === press.btn || (!rel && near)) {
-          var meta = _stageTargetMedia.get(press.btn);
-          var liveStage = (meta && meta.stage && meta.stage.isConnected) ? meta.stage : press.btn.parentElement;
-          var liveMedia = (meta && meta.media && meta.media.isConnected && liveStage && liveStage.contains(meta.media))
-            ? meta.media
-            : (liveStage ? liveStage.querySelector('video, img') : null);
-          openNativeDownloader('', liveMedia, liveStage);
-        }
-        _swallowDownloadClickAt = Date.now();
       }, true);
 
       window.addEventListener('mousedown', function (e) {
@@ -1371,14 +1709,14 @@
       }, true);
 
       window.addEventListener('pointercancel', function (e) {
-        if (_activeDownloadPress && e.pointerId === _activeDownloadPress.pointerId) {
-          _activeDownloadPress = null;
+        if (_activeDownloadPressId !== null && e.pointerId === _activeDownloadPressId) {
+          _activeDownloadPressId = null;
         }
         _activeDownloadMouse = false;
       }, true);
 
       window.addEventListener('blur', function () {
-        _activeDownloadPress = null;
+        _activeDownloadPressId = null;
         _activeDownloadMouse = false;
       });
 
@@ -1391,20 +1729,19 @@
       }, true);
 
       window.addEventListener('click', function (e) {
-        if (_swallowDownloadClickAt && Date.now() - _swallowDownloadClickAt < 400) {
-          _swallowDownloadClickAt = 0;
-          e.preventDefault();
-          e.stopPropagation();
-          e.stopImmediatePropagation();
-          return;
-        }
         var btn = downloadButtonFromEvent(e.target, e.clientX, e.clientY);
         if (!btn) return;
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         var meta = _stageTargetMedia.get(btn);
-        openNativeDownloader('', meta ? meta.media : null, meta ? meta.stage : null);
+        var liveStage = (meta && meta.stage && meta.stage.isConnected) ? meta.stage : btn.parentElement;
+        var liveMedia = (liveStage && meta && meta.media instanceof HTMLImageElement)
+          ? (pickVisibleImageInStage(liveStage) || meta.media)
+          : ((meta && meta.media && meta.media.isConnected && liveStage && liveStage.contains(meta.media))
+            ? meta.media
+            : (liveStage ? liveStage.querySelector('video, img') : null));
+        openNativeDownloader('', liveMedia, liveStage);
       }, true);
 
       // ── 5c. Photo-post Drag Navigation (Exempts .ttnow-download-btn!) ─────
@@ -1472,22 +1809,26 @@
       }
 
       document.addEventListener('pointerdown', function (e) {
-        if (window.__tiktoknow_is_dm()) return;
+        if (window.__tiktoknow_is_dm() || state.settingsModal || _carouselDrag) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
         if (e.target && e.target.closest &&
-          e.target.closest('.ttnow-download-btn, input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
+          e.target.closest('.ttnow-download-btn, #ttnow-titlebar-overlay, .ttnow-settings-modal, a, button, [role="button"], input, textarea, select, [contenteditable=""], [contenteditable="true"]')) return;
         var ctx = findPhotoContext(e.target);
-        if (!ctx) return;
+        if (!ctx || ctx.single) return;
         _carouselDrag = {
           ctx: ctx,
+          pointerId: e.pointerId,
           startX: e.clientX, startY: e.clientY,
           dx: 0, dy: 0, active: false, bailed: false, moved: false,
-          savedTrackStyle: ctx.track ? ctx.track.getAttribute('style') : null
+          savedTranslate: ctx.track ? ctx.track.style.translate : '',
+          savedTransition: ctx.track ? ctx.track.style.transition : ''
         };
       }, true);
 
       document.addEventListener('pointermove', function (e) {
-        if (!_carouselDrag) return;
+        if (!_carouselDrag || (e.pointerId !== undefined && e.pointerId !== _carouselDrag.pointerId)) return;
         var d = _carouselDrag;
+        if (d.bailed) return;
         d.dx = e.clientX - d.startX;
         d.dy = e.clientY - d.startY;
         if (Math.abs(d.dx) + Math.abs(d.dy) > 6) d.moved = true;
@@ -1502,7 +1843,8 @@
         e.preventDefault();
         if (d.ctx.track) {
           d.ctx.track.style.transition = 'none';
-          d.ctx.track.style.transform = 'translateX(' + d.dx + 'px)';
+          // Use standalone CSS `translate` so TikTok's `transform: translateX(-N00%)` slide offset is preserved.
+          d.ctx.track.style.translate = d.dx + 'px 0';
         }
       }, true);
 
@@ -1511,13 +1853,14 @@
         var d = _carouselDrag;
         _carouselDrag = null;
         if (d.ctx.track) {
-          if (d.savedTrackStyle === null) d.ctx.track.removeAttribute('style');
-          else d.ctx.track.setAttribute('style', d.savedTrackStyle);
+          d.ctx.track.style.translate = d.savedTranslate;
+          d.ctx.track.style.transition = d.savedTransition;
         }
         return d;
       }
 
-      document.addEventListener('pointerup', function () {
+      document.addEventListener('pointerup', function (e) {
+        if (!_carouselDrag || (e.pointerId !== undefined && e.pointerId !== _carouselDrag.pointerId)) return;
         var d = resetCarouselDrag();
         if (!d) return;
         if (d.bailed || !d.active || Math.abs(d.dx) < CAROUSEL_DRAG_THRESHOLD) {
@@ -1529,7 +1872,11 @@
         if (d.moved) { _suppressClickUntil = Date.now() + 400; _suppressClickWrap = d.ctx.wrap; }
       }, true);
 
-      document.addEventListener('pointercancel', resetCarouselDrag, true);
+      document.addEventListener('pointercancel', function (e) {
+        if (_carouselDrag && (e.pointerId === undefined || e.pointerId === _carouselDrag.pointerId)) {
+          resetCarouselDrag();
+        }
+      }, true);
       window.addEventListener('blur', resetCarouselDrag);
 
       document.addEventListener('click', function (e) {
@@ -1540,10 +1887,6 @@
           e.preventDefault();
           e.stopPropagation();
         }
-      }, true);
-
-      document.addEventListener('dragstart', function (e) {
-        if (_carouselDrag) e.preventDefault();
       }, true);
 
       // ── Unified Debounced MutationObserver (Zero full-page innerText) ────
@@ -1574,9 +1917,13 @@
             if (node.tagName === 'VIDEO') {
               setupVideoListeners(node);
               needsScan = true;
+            } else if (node.tagName === 'IMG') {
+              if (!node.closest || !node.closest('header, nav, [class*="Comment"], [class*="SideNav"], [class*="Avatar"], [data-e2e*="avatar"]')) {
+                needsScan = true;
+              }
             } else if (node.querySelector) {
               if (node.querySelector('video, img')) needsScan = true;
-              if (checkAuthToastNodes(node)) {
+              if (!_lastReportedHandle && checkAuthToastNodes(node)) {
                 var handle = getTikTokUserHandle();
                 var nextTitle = handle ? ('TIKTOKNOW:' + handle) : 'TIKTOKNOW_LOGGED_IN';
                 if (document.title !== nextTitle) document.title = nextTitle;
@@ -1587,7 +1934,8 @@
         if (needsScan) scheduleStageScan();
       }).observe(document.documentElement, { childList: true, subtree: true });
 
-      window.addEventListener('scroll', function () {
+      window.addEventListener('scroll', function (e) {
+        if (e.target && e.target.closest && e.target.closest('[class*="Comment"], [class*="Message"]')) return;
         scheduleStageScan();
       }, { capture: true, passive: true });
       window.addEventListener('resize', function () {
@@ -1602,47 +1950,41 @@
 
       // ── 5b. Pause-on-Minimize & Resume-on-Restore ────────────────────────
       window.__onWindowHidden = function () {
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo();
         var wasPlaying = !!(v && !v.paused);
-        _playingAudios = Array.from(document.querySelectorAll('audio')).filter(function (a) { return !a.paused; });
-        _resumeOnVisible = _intendedPlaying || wasPlaying || _playingAudios.length > 0;
+        var activeAudios = Array.from(document.querySelectorAll('audio')).filter(function (a) { return !a.paused; });
+        if (activeAudios.length > 0) _playingAudios = activeAudios;
+        // OR-preserve so repeated hide calls cannot clobber resume state.
+        _resumeOnVisible = _resumeOnVisible || _intendedPlaying || wasPlaying || activeAudios.length > 0;
         window.pauseAllVideos();
         if (wasPlaying && v && !window.__tiktoknow_is_dm()) {
-          try {
-            var r = v.getBoundingClientRect();
-            var cx = (r && r.width) ? r.left + r.width / 2 : window.innerWidth / 2;
-            var cy = (r && r.height) ? r.top + r.height / 2 : window.innerHeight / 2;
-            v.dispatchEvent(new MouseEvent('click', {
-              bubbles: true, cancelable: true, clientX: cx, clientY: cy, view: window
-            }));
-            if (!v.paused) v.pause();
-          } catch (_) {}
           _wasMutedBeforeHide = v.muted;
           _mutedByHide = !v.muted;
-          if (!v.muted) v.muted = true;
+          if (!v.muted) setVideoMutedSynced(v, true);
         }
       };
 
       window.__resumeIfNeeded = function () {
         if (!_resumeOnVisible) return;
         _resumeOnVisible = false;
-        var v = activeVideo || document.querySelector('video');
-        if (!v) {
-          _playingAudios.forEach(function (a) {
-            if (a.paused) {
-              var p = a.play();
-              if (p && p.catch) p.catch(function () {});
-            }
-          });
-          _playingAudios = [];
+        var audios = _playingAudios;
+        _playingAudios = [];
+        if (window.__tiktoknow_is_dm() || state.settingsModal) {
+          _mutedByHide = false;
           return;
         }
+        var v = activeVideo && activeVideo.isConnected ? activeVideo : findActiveOnScreenVideo();
         if (_mutedByHide) {
-          _programmaticAudio = true;
-          try { v.muted = _wasMutedBeforeHide; } finally { _programmaticAudio = false; }
+          if (v) setVideoMutedSynced(v, shouldKeepVideoMuted(v) ? true : _wasMutedBeforeHide);
           _mutedByHide = false;
         }
-        if (v.paused) {
+        audios.forEach(function (a) {
+          if (a.isConnected && a.paused) {
+            var p = a.play();
+            if (p && p.catch) p.catch(function () {});
+          }
+        });
+        if (v && v.paused && !(v.dataset && v.dataset.ttnowUserPaused === '1')) {
           var p2 = v.play();
           if (p2 && p2.catch) p2.catch(function () {});
         }
@@ -1708,31 +2050,37 @@
 
       window.togglePlayPause = function () {
         if (window.__tiktoknow_is_dm()) return;
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo() || activeVideo || document.querySelector('video');
         if (!v) return;
         if (v.paused) {
+          delete v.dataset.ttnowUserPaused;
           var p = v.play();
           if (p && p.catch) p.catch(function () {});
           _intendedPlaying = true;
         } else {
+          v.dataset.ttnowUserPaused = '1';
           v.pause();
           _intendedPlaying = false;
         }
       };
 
       window.toggleMute = function () {
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo() || activeVideo || document.querySelector('video');
         if (v) {
-          _userTouchedAudio = true;
+          var nextMuted = !v.muted;
+          state.userAudioPreference = nextMuted ? 'muted' : 'unmuted';
           v.dataset.ttnowUserAudio = '1';
-          v.muted = !v.muted;
-          showToast(v.muted ? 'Muted' : 'Unmuted');
+          if (nextMuted) v.dataset.ttnowUserMuted = '1';
+          else delete v.dataset.ttnowUserMuted;
+          setVideoMutedSynced(v, nextMuted);
+          if (!nextMuted && (v.volume || 0) <= 0.005) setVideoVolumeSynced(v, 0.5);
+          showToast(nextMuted ? 'Muted' : 'Unmuted');
         }
       };
 
       window.seekBy = function (delta) {
         if (window.__tiktoknow_is_dm()) return;
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo() || activeVideo || document.querySelector('video');
         if (!v) {
           var nextBtn = document.querySelector('[data-e2e="arrow-next"]');
           var prevBtn = document.querySelector('[data-e2e="arrow-prev"]');
@@ -1746,7 +2094,7 @@
       };
 
       window.togglePip = function () {
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo() || activeVideo || document.querySelector('video');
         if (!v) return;
         if (document.pictureInPictureElement) {
           document.exitPictureInPicture().catch(function () {});
@@ -1766,7 +2114,7 @@
       }
 
       window.captureFrame = function () {
-        var v = activeVideo || document.querySelector('video');
+        var v = window.__tiktoknowActiveVideo() || activeVideo || document.querySelector('video');
         if (!v || !v.videoWidth || !v.videoHeight) {
           showToast('No video frame available');
           return;
@@ -1775,7 +2123,9 @@
           var c = document.createElement('canvas');
           c.width = v.videoWidth;
           c.height = v.videoHeight;
-          c.getContext('2d').drawImage(v, 0, 0);
+          var ctx = c.getContext('2d');
+          if (!ctx) { showToast('Canvas unavailable for frame capture'); return; }
+          ctx.drawImage(v, 0, 0);
           triggerPngDownload(c.toDataURL('image/png'));
         } catch (_) {
           // CORS-tainted video element fallback: retry via temporary CORS-enabled clone at currentTime
@@ -1794,14 +2144,7 @@
               tmp.removeAttribute('src');
               tmp.load();
             };
-            var timer = setTimeout(function () {
-              if (!done) {
-                done = true;
-                cleanup();
-                showToast('Frame capture blocked by TikTok CORS');
-              }
-            }, 3500);
-            tmp.addEventListener('seeked', function () {
+            var drawTmp = function () {
               if (done) return;
               done = true;
               clearTimeout(timer);
@@ -1809,16 +2152,31 @@
                 var c2 = document.createElement('canvas');
                 c2.width = tmp.videoWidth || v.videoWidth;
                 c2.height = tmp.videoHeight || v.videoHeight;
-                c2.getContext('2d').drawImage(tmp, 0, 0);
+                var ctx2 = c2.getContext('2d');
+                if (!ctx2) { showToast('Canvas unavailable for frame capture'); return; }
+                ctx2.drawImage(tmp, 0, 0);
                 triggerPngDownload(c2.toDataURL('image/png'));
               } catch (_) {
                 showToast('Frame capture blocked by TikTok CORS');
               } finally {
                 cleanup();
               }
-            }, { once: true });
+            };
+            var timer = setTimeout(function () {
+              if (!done) {
+                done = true;
+                cleanup();
+                showToast('Frame capture blocked by TikTok CORS');
+              }
+            }, 3500);
+            tmp.addEventListener('seeked', drawTmp, { once: true });
             tmp.addEventListener('loadeddata', function () {
-              try { tmp.currentTime = v.currentTime || 0; } catch (_) {}
+              var at = v.currentTime || 0;
+              if (at <= 0.001) {
+                drawTmp();
+                return;
+              }
+              try { tmp.currentTime = at; } catch (_) { drawTmp(); }
             }, { once: true });
             tmp.addEventListener('error', function () {
               if (!done) {
@@ -1864,30 +2222,99 @@
         }
       };
 
-      // ── 6. Native Desktop Navigation Engine ──────────────────────────────
+      // ── 6. Native Desktop Navigation, Zoom & Settings Shortcuts ──────────
+      function isTextField(el) {
+        if (!el) return false;
+        var tag = el.tagName;
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+        if (tag === 'INPUT') {
+          var t = String(el.type || 'text').toLowerCase();
+          return !/^(range|checkbox|radio|button|submit|reset)$/.test(t);
+        }
+        if (el.isContentEditable) return true;
+        if (el.getAttribute) {
+          var role = String(el.getAttribute('role') || '').toLowerCase();
+          if (role === 'textbox' || role === 'searchbox' || role === 'combobox' || role === 'spinbutton' || role === 'slider') return true;
+          if (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '') return true;
+        }
+        return false;
+      }
+
+      function isInteractiveControl(el) {
+        if (!el || !el.closest) return false;
+        return Boolean(el.closest('button, a[href], [role="button"], [role="link"], [role="checkbox"], [role="switch"], [role="slider"]'));
+      }
+
+      function triggerZoom(action) {
+        nativeInvoke('adjust_zoom', { action: action }).catch(function () {});
+      }
+
       window.addEventListener('keydown', function (e) {
+        if (e.isComposing) return;
+        // Settings shortcut: Ctrl/Cmd + ,
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === ',') {
+          e.preventDefault();
+          openSettingsModal();
+          return;
+        }
+        // Native Zoom shortcuts: Ctrl/Cmd + =/+/-/0
+        if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+          if (e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd') {
+            e.preventDefault();
+            triggerZoom('in');
+            return;
+          }
+          if (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract') {
+            e.preventDefault();
+            triggerZoom('out');
+            return;
+          }
+          if (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0') {
+            e.preventDefault();
+            triggerZoom('reset');
+            return;
+          }
+        }
+        if (state.settingsModal) return;
         if (e.ctrlKey || e.metaKey || e.altKey) return;
-        if (window.__tiktoknow_typing) return;
+        if (e.shiftKey && e.key !== '+') return;
 
         var ae = document.activeElement;
-        var activeTag = ae ? ae.tagName : '';
-        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'BUTTON' || activeTag === 'SELECT'
-          || (ae && (ae.isContentEditable || (ae.getAttribute && ae.getAttribute('contenteditable') === 'true')))) {
+        if (isTextField(ae)) {
           if (e.key === 'Escape') { try { ae.blur(); } catch (_) {} }
           return;
         }
 
         var key = e.key.toLowerCase();
-        if (e.key === 'ArrowDown' || key === 'j') {
-          window.scrollFeedBy(window.innerHeight * 0.85);
-        } else if (e.key === 'ArrowUp' || key === 'k') {
-          window.scrollFeedBy(-window.innerHeight * 0.85);
-        } else if (e.code === 'Space') {
+        var onControl = isInteractiveControl(ae);
+        if (e.code === 'Space') {
+          if (onControl || window.__tiktoknow_is_dm()) return;
           e.preventDefault();
           window.togglePlayPause();
+          return;
+        }
+        if (key === 'd' || e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+          triggerZoom('in');
+          return;
+        }
+        if (e.key === '-' || e.code === 'NumpadSubtract') {
+          triggerZoom('out');
+          return;
+        }
+        if (window.__tiktoknow_is_dm()) return;
+        if (e.key === 'ArrowDown' || key === 'j') {
+          if (onControl) return;
+          e.preventDefault();
+          window.scrollFeedBy(window.innerHeight * 0.85, 'auto');
+        } else if (e.key === 'ArrowUp' || key === 'k') {
+          if (onControl) return;
+          e.preventDefault();
+          window.scrollFeedBy(-window.innerHeight * 0.85, 'auto');
         } else if (e.key === 'ArrowLeft') {
+          if (ae && ((ae.tagName === 'INPUT' && String(ae.type || '').toLowerCase() === 'range') || (ae.getAttribute && ae.getAttribute('role') === 'slider'))) return;
           window.seekBy(-5);
         } else if (e.key === 'ArrowRight') {
+          if (ae && ((ae.tagName === 'INPUT' && String(ae.type || '').toLowerCase() === 'range') || (ae.getAttribute && ae.getAttribute('role') === 'slider'))) return;
           window.seekBy(5);
         } else if (key === 'm') {
           window.toggleMute();
@@ -1896,25 +2323,701 @@
         } else if (key === 's') {
           window.captureFrame();
         } else if (key === 'a') {
+          // Preserve bare `A` for Auto-Scroll in TikTok-Now.
           window.toggleAutoScroll();
-        } else if (key === 'r') {
-          window.location.reload();
         }
       });
 
-      function isTextField(el) {
-        return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+      // ── 6b. Settings, Appearance, Borderless Titlebar & Updater UI ───────
+      function titlebarSvg(kind) {
+        if (kind === 'minimize') {
+          return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" style="pointer-events:none"><line x1="2" y1="6.5" x2="10" y2="6.5"/></svg>';
+        }
+        if (kind === 'restore') {
+          return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.15" aria-hidden="true" style="pointer-events:none"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.6"/><path d="M4 3.5V2.3a.3.3 0 0 1 .3-.3h5.4a.3.3 0 0 1 .3.3v5.4a.3.3 0 0 1-.3.3H8.5"/></svg>';
+        }
+        if (kind === 'maximize') {
+          return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" style="pointer-events:none"><rect x="2" y="2" width="8" height="8" rx="0.6"/></svg>';
+        }
+        return '<svg viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true" style="pointer-events:none"><line x1="2.2" y1="2.2" x2="9.8" y2="9.8"/><line x1="9.8" y1="2.2" x2="2.2" y2="9.8"/></svg>';
       }
-      window.addEventListener('keydown', function () {
-        if (isTextField(document.activeElement)) {
-          window.__tiktoknow_typing = true;
+
+      function detectOverlayTheme() {
+        try {
+          var targets = [document.body, document.documentElement];
+          for (var i = 0; i < targets.length; i++) {
+            if (!targets[i]) continue;
+            var bg = getComputedStyle(targets[i]).backgroundColor;
+            var m = bg && bg.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?\)/);
+            if (!m) continue;
+            if (m[4] !== undefined && parseFloat(m[4]) < 0.1) continue;
+            var lum = 0.299 * Number(m[1]) + 0.587 * Number(m[2]) + 0.114 * Number(m[3]);
+            return lum > 160 ? 'light' : 'dark';
+          }
+        } catch (_) {}
+        return 'dark';
+      }
+
+      function updateTitlebarMaxIcon(btn, maximized) {
+        if (!btn) return;
+        btn.dataset.maximized = maximized ? '1' : '0';
+        var label = maximized ? 'Restore window' : 'Maximize window';
+        btn.setAttribute('aria-label', label);
+        btn.title = label;
+        btn.innerHTML = titlebarSvg(maximized ? 'restore' : 'maximize');
+      }
+
+      function syncTitlebarMaxState() {
+        var btn = document.getElementById('ttnow-titlebar-max');
+        if (!btn || !getInvoke()) return;
+        nativeInvoke('window_control', { action: 'is_maximized' }).then(function (res) {
+          if (res && typeof res.maximized === 'boolean') updateTitlebarMaxIcon(btn, res.maximized);
+        }).catch(function () {});
+      }
+
+      function syncTitlebarOverlay() {
+        var existing = document.getElementById('ttnow-titlebar-overlay');
+        if (!state.settings.borderlessTitlebar) {
+          if (existing) {
+            existing.remove();
+            scheduleStageScan(30);
+          }
+          return;
         }
-      }, true);
-      window.addEventListener('focusout', function (e) {
-        if (isTextField(e.target) && !isTextField(document.activeElement)) {
-          window.__tiktoknow_typing = false;
+        if (!document.body) return;
+        if (existing) {
+          existing.setAttribute('data-theme', detectOverlayTheme());
+          syncTitlebarMaxState();
+          return;
         }
-      }, true);
+        var bar = document.createElement('div');
+        bar.id = 'ttnow-titlebar-overlay';
+        bar.setAttribute('data-theme', detectOverlayTheme());
+
+        var drag = document.createElement('div');
+        drag.className = 'ttnow-titlebar-drag';
+        if (window.__ttnowIsElectron) {
+          drag.setAttribute('data-electron-drag', '1');
+        } else {
+          drag.setAttribute('data-tauri-drag-region', '');
+          drag.addEventListener('mousedown', function (ev) {
+            if (ev.button === 0 && ev.detail === 1) {
+              nativeInvoke('window_control', { action: 'drag' }).catch(function () {});
+            }
+          });
+        }
+        drag.addEventListener('dblclick', function () {
+          nativeInvoke('window_control', { action: 'toggle_maximize' }).then(function (res) {
+            if (res && typeof res.maximized === 'boolean') updateTitlebarMaxIcon(document.getElementById('ttnow-titlebar-max'), res.maximized);
+          }).catch(function () {});
+        });
+
+        var controls = document.createElement('div');
+        controls.className = 'ttnow-titlebar-controls';
+
+        var minBtn = document.createElement('button');
+        minBtn.type = 'button';
+        minBtn.className = 'ttnow-titlebar-btn';
+        minBtn.setAttribute('aria-label', 'Minimize window');
+        minBtn.title = 'Minimize';
+        minBtn.innerHTML = titlebarSvg('minimize');
+        minBtn.addEventListener('click', function () {
+          nativeInvoke('window_control', { action: 'minimize' }).catch(function () {});
+        });
+
+        var maxBtn = document.createElement('button');
+        maxBtn.type = 'button';
+        maxBtn.id = 'ttnow-titlebar-max';
+        maxBtn.className = 'ttnow-titlebar-btn';
+        updateTitlebarMaxIcon(maxBtn, false);
+        maxBtn.addEventListener('click', function () {
+          nativeInvoke('window_control', { action: 'toggle_maximize' }).then(function (res) {
+            if (res && typeof res.maximized === 'boolean') updateTitlebarMaxIcon(maxBtn, res.maximized);
+          }).catch(function () {});
+        });
+
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'ttnow-titlebar-btn ttnow-titlebar-btn--close';
+        closeBtn.setAttribute('aria-label', 'Hide to tray');
+        closeBtn.title = 'Hide to tray';
+        closeBtn.innerHTML = titlebarSvg('close');
+        closeBtn.addEventListener('click', function () {
+          nativeInvoke('window_control', { action: 'close' }).catch(function () {});
+        });
+
+        controls.appendChild(minBtn);
+        controls.appendChild(maxBtn);
+        controls.appendChild(closeBtn);
+        bar.appendChild(drag);
+        bar.appendChild(controls);
+        document.body.appendChild(bar);
+        syncTitlebarMaxState();
+        scheduleStageScan(30);
+
+        if (!state.titlebarResizeBound) {
+          state.titlebarResizeBound = true;
+          window.addEventListener('resize', function () {
+            if (!state.settings.borderlessTitlebar) return;
+            if (state.titlebarResizeTimer) clearTimeout(state.titlebarResizeTimer);
+            state.titlebarResizeTimer = setTimeout(function () {
+              state.titlebarResizeTimer = null;
+              syncTitlebarMaxState();
+            }, 120);
+          }, { passive: true });
+        }
+      }
+      _ttnowSyncTitlebarRef = syncTitlebarOverlay;
+
+      function applySettingsClasses() {
+        var html = document.documentElement;
+        var mode = state.settings.appearance || 'match';
+        if (html) {
+          html.classList.toggle('ttnow-hide-dl', !state.settings.showDownloadButton);
+          html.classList.toggle('ttnow-borderless', Boolean(state.settings.borderlessTitlebar));
+          html.setAttribute('data-ttnow-appearance', mode);
+        }
+        if (_ttnowPageLoaded && mode === 'match') {
+          var darkCanvas = document.getElementById('tiktok-now-dark-canvas');
+          if (darkCanvas) darkCanvas.remove();
+        }
+        if (!state.settings.showDownloadButton) removeAllStageButtons();
+        else if (document.body) scheduleStageScan(60);
+        if (!document.body && !state.settingsDomHooked) {
+          state.settingsDomHooked = true;
+          document.addEventListener('DOMContentLoaded', function () {
+            syncTitlebarOverlay();
+          }, { once: true });
+        } else {
+          syncTitlebarOverlay();
+        }
+      }
+
+      function saveSettingsPatch(patch) {
+        var prevSettings = Object.assign({}, state.settings);
+        var prevAudioPref = state.userAudioPreference;
+        var mutedByThis = [];
+        var unmutedByThis = [];
+        var keys = Object.keys(patch || {});
+        var onlyTimestamp = keys.length === 1 && keys[0] === 'lastUpdateCheckAt';
+        state.settings = normalizeSettings(Object.assign({}, state.settings, patch));
+        if (Object.prototype.hasOwnProperty.call(patch, 'muteVideosByDefault')) {
+          if (patch.muteVideosByDefault) {
+            state.userAudioPreference = 'muted';
+            document.querySelectorAll('video').forEach(function (v) {
+              if (!v.muted) { mutedByThis.push(v); setVideoMutedSynced(v, true); }
+            });
+          } else if (state.userAudioPreference === 'muted') {
+            state.userAudioPreference = 'auto';
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(patch, 'muteAppAudio')) {
+          if (patch.muteAppAudio) {
+            document.querySelectorAll('video').forEach(function (v) {
+              if (!v.muted) { mutedByThis.push(v); setVideoMutedSynced(v, true); }
+            });
+          } else {
+            var active = window.__tiktoknowActiveVideo();
+            if (active && active.muted && !shouldKeepVideoMuted(active)) {
+              unmutedByThis.push(active);
+              setVideoMutedSynced(active, false);
+            }
+          }
+        }
+        if (!onlyTimestamp) {
+          applySettingsClasses();
+          if (Object.prototype.hasOwnProperty.call(patch, 'appearance')) {
+            reportThemeBackground(true);
+          }
+        }
+        return nativeInvoke('update_settings', { patch: patch }).then(function (res) {
+          if (res && res.settings) {
+            state.settings = normalizeSettings(res.settings);
+            if (!onlyTimestamp) applySettingsClasses();
+          }
+          return res;
+        }).catch(function (err) {
+          state.settings = prevSettings;
+          state.userAudioPreference = prevAudioPref;
+          mutedByThis.forEach(function (v) { setVideoMutedSynced(v, false); });
+          unmutedByThis.forEach(function (v) { setVideoMutedSynced(v, true); });
+          if (!onlyTimestamp) {
+            applySettingsClasses();
+            if (Object.prototype.hasOwnProperty.call(patch, 'appearance')) {
+              reportThemeBackground(true);
+            }
+          }
+          throw err;
+        });
+      }
+
+      function stopAudioPolling() {
+        if (state.audioPollTimer) {
+          clearInterval(state.audioPollTimer);
+          state.audioPollTimer = null;
+        }
+      }
+
+      function closeSettingsModal() {
+        stopAudioPolling();
+        if (!state.settingsModal) return;
+        var m = state.settingsModal;
+        state.settingsModal = null;
+        document.removeEventListener('keydown', m.onKey, true);
+        m.overlay.remove();
+        if (m.prevFocus && typeof m.prevFocus.focus === 'function') {
+          try { m.prevFocus.focus({ preventScroll: true }); } catch (_) {}
+        }
+      }
+
+      function openSettingsModal(opts) {
+        if (state.settingsModal) {
+          if (opts && opts.checkUpdates && typeof state.settingsModal.runUpdateCheck === 'function') {
+            state.settingsModal.runUpdateCheck();
+          }
+          return;
+        }
+        if (!document.body) return;
+        var prevFocus = document.activeElement;
+        var overlay = document.createElement('div');
+        overlay.className = 'ttnow-settings-modal';
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-label', 'TikTok-Now Settings');
+        if (window.__ttnowDisableBackdropBlur) overlay.setAttribute('data-no-blur', '1');
+
+        ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'dblclick'].forEach(function (evt) {
+          overlay.addEventListener(evt, function (ev) { ev.stopPropagation(); });
+        });
+        overlay.addEventListener('contextmenu', function (ev) { ev.preventDefault(); ev.stopPropagation(); });
+        overlay.addEventListener('wheel', function (ev) {
+          if (ev.target === overlay) ev.preventDefault();
+          ev.stopPropagation();
+        }, { passive: false });
+        overlay.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          if (ev.target === overlay) closeSettingsModal();
+        });
+
+        var panel = document.createElement('div');
+        panel.className = 'ttnow-settings-panel';
+
+        var head = document.createElement('div');
+        head.className = 'ttnow-settings-head';
+        var title = document.createElement('h2');
+        title.className = 'ttnow-settings-title';
+        title.textContent = 'Settings';
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'ttnow-settings-close';
+        closeBtn.setAttribute('aria-label', 'Close Settings');
+        closeBtn.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+        closeBtn.addEventListener('click', closeSettingsModal);
+        head.appendChild(title);
+        head.appendChild(closeBtn);
+        panel.appendChild(head);
+
+        function makeSection(label) {
+          var sec = document.createElement('div');
+          sec.className = 'ttnow-settings-section';
+          var st = document.createElement('h3');
+          st.className = 'ttnow-settings-section-title';
+          st.textContent = label;
+          sec.appendChild(st);
+          panel.appendChild(sec);
+          return sec;
+        }
+
+        function makeToggleRow(parent, label, desc, checked, onChange) {
+          var row = document.createElement('label');
+          row.className = 'ttnow-settings-row';
+          var text = document.createElement('span');
+          text.className = 'ttnow-settings-row-text';
+          var l = document.createElement('span');
+          l.className = 'ttnow-settings-label';
+          l.textContent = label;
+          var d = document.createElement('span');
+          d.className = 'ttnow-settings-desc';
+          d.textContent = desc;
+          text.appendChild(l);
+          text.appendChild(d);
+          var input = document.createElement('input');
+          input.type = 'checkbox';
+          input.className = 'ttnow-settings-toggle';
+          input.checked = Boolean(checked);
+          input.addEventListener('change', function () {
+            onChange(input.checked, input);
+          });
+          row.appendChild(text);
+          row.appendChild(input);
+          parent.appendChild(row);
+          return input;
+        }
+
+        // Window & Controls
+        var winSec = makeSection('Window and controls');
+        var restartRow = document.createElement('div');
+        restartRow.className = 'ttnow-settings-row';
+        restartRow.hidden = true;
+        var restartText = document.createElement('span');
+        restartText.className = 'ttnow-settings-desc';
+        restartText.textContent = 'Restart TikTok-Now to finish applying the title bar change.';
+        var restartBtn = document.createElement('button');
+        restartBtn.type = 'button';
+        restartBtn.className = 'ttnow-settings-btn ttnow-settings-btn--primary';
+        restartBtn.textContent = 'Restart Now';
+        restartBtn.addEventListener('click', function () {
+          nativeInvoke('restart_app').catch(function () {});
+        });
+        restartRow.appendChild(restartText);
+        restartRow.appendChild(restartBtn);
+
+        makeToggleRow(
+          winSec,
+          'Borderless title bar',
+          'Hide the OS title bar and use compact top-right window controls.',
+          state.settings.borderlessTitlebar,
+          function (val, input) {
+            saveSettingsPatch({ borderlessTitlebar: val }).then(function (res) {
+              if (res && res.requiresRestart) restartRow.hidden = false;
+            }).catch(function (err) {
+              input.checked = !val;
+              showToast('Could not save setting: ' + (err.message || err));
+            });
+          }
+        );
+        makeToggleRow(
+          winSec,
+          'Show download button on posts',
+          'Display the stage-anchored button on videos and photo carousels.',
+          state.settings.showDownloadButton,
+          function (val, input) {
+            saveSettingsPatch({ showDownloadButton: val }).catch(function (err) {
+              input.checked = !val;
+              showToast('Could not save setting: ' + (err.message || err));
+            });
+          }
+        );
+        winSec.appendChild(restartRow);
+
+        // Audio + Live Peak Meter
+        var audioSec = makeSection('Audio');
+        makeToggleRow(
+          audioSec,
+          'Start videos muted',
+          'Keep autoplay videos muted until you unmute them.',
+          state.settings.muteVideosByDefault,
+          function (val, input) {
+            saveSettingsPatch({ muteVideosByDefault: val }).catch(function (err) {
+              input.checked = !val;
+              showToast('Could not save setting: ' + (err.message || err));
+            });
+          }
+        );
+        makeToggleRow(
+          audioSec,
+          'Mute TikTok-Now audio',
+          'Silence all audio from this app (OS session + player).',
+          state.settings.muteAppAudio,
+          function (val, input) {
+            saveSettingsPatch({ muteAppAudio: val }).catch(function (err) {
+              input.checked = !val;
+              showToast('Could not save setting: ' + (err.message || err));
+            });
+          }
+        );
+        var meterRow = document.createElement('div');
+        meterRow.className = 'ttnow-audio-status';
+        var meterLabel = document.createElement('span');
+        meterLabel.className = 'ttnow-audio-label';
+        meterLabel.textContent = 'Checking audio...';
+        var meterTrack = document.createElement('div');
+        meterTrack.className = 'ttnow-audio-meter';
+        var meterFill = document.createElement('div');
+        meterFill.className = 'ttnow-audio-fill';
+        meterTrack.appendChild(meterFill);
+        meterRow.appendChild(meterLabel);
+        meterRow.appendChild(meterTrack);
+        audioSec.appendChild(meterRow);
+
+        function pollAudioStatus() {
+          if (!state.settingsModal || state.settingsModal.overlay !== overlay) return;
+          nativeInvoke('get_audio_status').then(function (s) {
+            if (!state.settingsModal || state.settingsModal.overlay !== overlay) return;
+            var activeVid = window.__tiktoknowActiveVideo();
+            var pct = Math.round(((s && s.peak) || 0) * 100);
+            if (s && s.muted) {
+              meterLabel.textContent = s.userMuted ? 'Muted (app)' : (s.hiddenMuted ? 'Muted (hidden)' : 'Muted (OS mixer)');
+              meterFill.style.background = '#f87171';
+              meterFill.style.transform = 'scaleX(0)';
+            } else if (!activeVid && pct === 0) {
+              meterLabel.textContent = 'Idle (no video)';
+              meterFill.style.background = '#34d399';
+              meterFill.style.transform = 'scaleX(0)';
+            } else if (activeVid && activeVid.muted) {
+              meterLabel.textContent = 'Video muted';
+              meterFill.style.background = '#fbbf24';
+              meterFill.style.transform = 'scaleX(0.15)';
+            } else {
+              meterLabel.textContent = (s && s.supported) ? ('Active ' + pct + '%') : 'Active';
+              meterFill.style.background = '#34d399';
+              meterFill.style.transform = 'scaleX(' + Math.max(0.05, Math.min(1, (s && s.peak) || 0.2)) + ')';
+            }
+          }).catch(function () {
+            meterLabel.textContent = 'Audio status unavailable';
+          });
+        }
+        pollAudioStatus();
+        state.audioPollTimer = setInterval(pollAudioStatus, 600);
+
+        // Appearance & Zoom
+        var lookSec = makeSection('Appearance and zoom');
+        var appRow = document.createElement('div');
+        appRow.className = 'ttnow-settings-row';
+        var appText = document.createElement('span');
+        appText.className = 'ttnow-settings-row-text';
+        var appLbl = document.createElement('span');
+        appLbl.className = 'ttnow-settings-label';
+        appLbl.textContent = 'Theme surface';
+        var appDesc = document.createElement('span');
+        appDesc.className = 'ttnow-settings-desc';
+        appDesc.textContent = 'Choose Match TikTok, soft graphite, or true AMOLED black.';
+        appText.appendChild(appLbl);
+        appText.appendChild(appDesc);
+        var appSel = document.createElement('select');
+        appSel.className = 'ttnow-settings-select';
+        appSel.setAttribute('aria-label', 'Theme surface');
+        [['match', 'Match TikTok'], ['graphite', 'Dark Graphite'], ['amoled', 'AMOLED Black']].forEach(function (pair) {
+          var o = document.createElement('option');
+          o.value = pair[0];
+          o.textContent = pair[1];
+          appSel.appendChild(o);
+        });
+        appSel.value = state.settings.appearance || 'match';
+        appSel.addEventListener('change', function () {
+          var prev = state.settings.appearance;
+          saveSettingsPatch({ appearance: appSel.value }).catch(function () {
+            appSel.value = prev;
+          });
+        });
+        appRow.appendChild(appText);
+        appRow.appendChild(appSel);
+        lookSec.appendChild(appRow);
+
+        var zoomRow = document.createElement('div');
+        zoomRow.className = 'ttnow-settings-row';
+        var zoomLbl = document.createElement('span');
+        zoomLbl.className = 'ttnow-settings-label';
+        zoomLbl.textContent = 'Page zoom';
+        var zoomControls = document.createElement('div');
+        zoomControls.className = 'ttnow-zoom-controls';
+        var zOut = document.createElement('button');
+        zOut.type = 'button'; zOut.className = 'ttnow-settings-btn'; zOut.textContent = '-'; zOut.setAttribute('aria-label', 'Zoom out');
+        var zVal = document.createElement('span');
+        zVal.className = 'ttnow-zoom-val'; zVal.textContent = '100%';
+        var zIn = document.createElement('button');
+        zIn.type = 'button'; zIn.className = 'ttnow-settings-btn'; zIn.textContent = '+'; zIn.setAttribute('aria-label', 'Zoom in');
+        var zReset = document.createElement('button');
+        zReset.type = 'button'; zReset.className = 'ttnow-settings-btn'; zReset.textContent = 'Reset';
+        function syncZoom(action) {
+          nativeInvoke('adjust_zoom', { action: action }).then(function (f) {
+            if (Number.isFinite(f)) zVal.textContent = Math.round(f * 100) + '%';
+          }).catch(function () {});
+        }
+        zOut.addEventListener('click', function () { syncZoom('out'); });
+        zIn.addEventListener('click', function () { syncZoom('in'); });
+        zReset.addEventListener('click', function () { syncZoom('reset'); });
+        syncZoom('get');
+        zoomControls.appendChild(zOut);
+        zoomControls.appendChild(zVal);
+        zoomControls.appendChild(zIn);
+        zoomControls.appendChild(zReset);
+        zoomRow.appendChild(zoomLbl);
+        zoomRow.appendChild(zoomControls);
+        lookSec.appendChild(zoomRow);
+
+        // Updates
+        var updSec = makeSection('Updates');
+        makeToggleRow(
+          updSec,
+          'Check for updates automatically',
+          'Checks GitHub Releases once every 24 hours on launch.',
+          state.settings.autoCheckUpdates,
+          function (val, input) {
+            saveSettingsPatch({ autoCheckUpdates: val }).catch(function (err) {
+              input.checked = !val;
+              showToast('Could not save setting: ' + (err.message || err));
+            });
+          }
+        );
+        var checkRow = document.createElement('div');
+        checkRow.className = 'ttnow-settings-row';
+        var checkDesc = document.createElement('span');
+        checkDesc.className = 'ttnow-settings-desc';
+        checkDesc.textContent = 'Updates are verified against SHA-256 checksums before opening the folder.';
+        var checkBtn = document.createElement('button');
+        checkBtn.type = 'button';
+        checkBtn.className = 'ttnow-settings-btn';
+        checkBtn.textContent = 'Check for Updates';
+        checkRow.appendChild(checkDesc);
+        checkRow.appendChild(checkBtn);
+        updSec.appendChild(checkRow);
+
+        var updBox = document.createElement('div');
+        updBox.className = 'ttnow-settings-update-box';
+        updBox.hidden = true;
+        var updStatus = document.createElement('div');
+        var updNotes = document.createElement('p');
+        updNotes.className = 'ttnow-settings-update-notes';
+        var updActions = document.createElement('div');
+        updActions.className = 'ttnow-settings-update-actions';
+        updBox.appendChild(updStatus);
+        updBox.appendChild(updNotes);
+        updBox.appendChild(updActions);
+        updSec.appendChild(updBox);
+
+        function runUpdateCheck() {
+          checkBtn.disabled = true;
+          checkBtn.textContent = 'Checking...';
+          updBox.hidden = false;
+          updStatus.textContent = 'Checking GitHub Releases...';
+          updNotes.textContent = '';
+          updActions.replaceChildren();
+          nativeInvoke('check_for_updates').then(function (res) {
+            saveSettingsPatch({ lastUpdateCheckAt: Math.floor(Date.now() / 1000) }).catch(function () {});
+            if (!res || !res.hasUpdate) {
+              var curVer = (res && res.currentVersion) ? (' (v' + res.currentVersion + ')') : '';
+              updStatus.textContent = 'You are up to date' + curVer + '.';
+              return;
+            }
+            updStatus.textContent = 'TikTok-Now v' + res.latestVersion + ' is available (current: v' + res.currentVersion + ').';
+            updNotes.textContent = res.notesSummary || '';
+            if (res.assetUrl && res.assetName) {
+              var dlBtn = document.createElement('button');
+              dlBtn.type = 'button';
+              dlBtn.className = 'ttnow-settings-btn ttnow-settings-btn--primary';
+              dlBtn.textContent = 'Download ' + res.assetName;
+              dlBtn.addEventListener('click', function () {
+                dlBtn.disabled = true;
+                dlBtn.textContent = 'Verifying...';
+                nativeInvoke('download_update').then(function () {
+                  dlBtn.textContent = 'Verified & Saved';
+                  showToast('Update verified and saved to Downloads/TikTok-Now/Updates');
+                }).catch(function (err) {
+                  dlBtn.disabled = false;
+                  dlBtn.textContent = 'Retry ' + res.assetName;
+                  updStatus.textContent = 'Download failed: ' + (err.message || err);
+                });
+              });
+              updActions.appendChild(dlBtn);
+            }
+            if (res.releaseUrl) {
+              var relBtn = document.createElement('button');
+              relBtn.type = 'button';
+              relBtn.className = 'ttnow-settings-btn';
+              relBtn.textContent = 'Open Release Page';
+              relBtn.addEventListener('click', function () {
+                window.__tiktoknow_open(res.releaseUrl);
+              });
+              updActions.appendChild(relBtn);
+            }
+          }).catch(function (err) {
+            updStatus.textContent = 'Update check failed: ' + (err.message || err);
+          }).finally(function () {
+            checkBtn.disabled = false;
+            checkBtn.textContent = 'Check for Updates';
+          });
+        }
+        checkBtn.addEventListener('click', runUpdateCheck);
+
+        // Shortcuts reference
+        var keySec = makeSection('Keyboard shortcuts');
+        var mod = isMacPlatform() ? 'Cmd' : 'Ctrl';
+        var grid = document.createElement('div');
+        grid.className = 'ttnow-shortcuts-grid';
+        [
+          ['Space', 'Play or pause'],
+          ['J / K or Arrows', 'Next or previous video'],
+          ['Left / Right', 'Seek 5s or flip photo'],
+          ['M', 'Mute or unmute'],
+          ['P', 'Picture-in-Picture'],
+          ['S', 'Capture video frame'],
+          ['A', 'Toggle Auto-Scroll'],
+          ['D / + / -', 'Zoom in or out'],
+          [mod + '+0', 'Reset zoom'],
+          [mod + '+,', 'Open Settings']
+        ].forEach(function (pair) {
+          var row = document.createElement('div');
+          var k = document.createElement('code');
+          k.textContent = pair[0];
+          row.appendChild(k);
+          row.appendChild(document.createTextNode(' ' + pair[1]));
+          grid.appendChild(row);
+        });
+        keySec.appendChild(grid);
+
+        overlay.appendChild(panel);
+        function onKey(ev) {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            closeSettingsModal();
+            return;
+          }
+          if (ev.key === 'Tab') {
+            var focusables = Array.from(panel.querySelectorAll('button, input, select, [tabindex]:not([tabindex="-1"])'))
+              .filter(function (el) { return !el.disabled && el.offsetParent !== null; });
+            if (!focusables.length) return;
+            var first = focusables[0];
+            var last = focusables[focusables.length - 1];
+            if (ev.shiftKey && document.activeElement === first) {
+              ev.preventDefault();
+              last.focus();
+            } else if (!ev.shiftKey && document.activeElement === last) {
+              ev.preventDefault();
+              first.focus();
+            }
+          }
+        }
+        document.addEventListener('keydown', onKey, true);
+        state.settingsModal = { overlay: overlay, prevFocus: prevFocus, onKey: onKey, runUpdateCheck: runUpdateCheck };
+        document.body.appendChild(overlay);
+        closeBtn.focus({ preventScroll: true });
+        if (opts && opts.checkUpdates) runUpdateCheck();
+      }
+
+      window.__ttnowOpenSettings = openSettingsModal;
+      window.__ttnowSyncTitlebar = syncTitlebarOverlay;
+      window.__ttnowApplySettings = function (next) {
+        var prevMuteDefault = state.settings.muteVideosByDefault;
+        state.settings = normalizeSettings(next);
+        try {
+          window.__TT_SETTINGS__ = Object.assign({}, state.settings);
+        } catch (_) {}
+        if (state.settings.muteVideosByDefault && state.userAudioPreference === 'auto') {
+          state.userAudioPreference = 'muted';
+        } else if (!state.settings.muteVideosByDefault && prevMuteDefault && state.userAudioPreference === 'muted') {
+          state.userAudioPreference = 'auto';
+        }
+        applySettingsClasses();
+      };
+
+      applySettingsClasses();
+
+      // Throttled 24h auto-update check (stamps timestamp only on success)
+      if (state.settings.autoCheckUpdates && getInvoke()) {
+        var nowSec = Math.floor(Date.now() / 1000);
+        if (nowSec - (state.settings.lastUpdateCheckAt || 0) >= 86400) {
+          setTimeout(function () {
+            nativeInvoke('check_for_updates').then(function (res) {
+              saveSettingsPatch({ lastUpdateCheckAt: Math.floor(Date.now() / 1000) }).catch(function () {});
+              if (res && res.hasUpdate) {
+                showToast('TikTok-Now v' + res.latestVersion + ' available. Open Settings to update.');
+              }
+            }).catch(function () {});
+          }, 6000);
+        }
+      }
 
       // ── 7. Adaptive Idle-Aware Polling (Handle + Stage + BG Sync) ────────
       var POLL_ACTIVE_MS = 1000;
@@ -1954,7 +3057,9 @@
           } else if (!document.hidden) {
             scanStageButtons();
           }
-          maybeStartupUnmute(activeVideo || document.querySelector('video'));
+          if (!document.hidden && activeVideo && activeVideo.isConnected) {
+            maybeStartupUnmute(activeVideo);
+          }
         } catch (_) {
         } finally {
           _pollRunning = false;
@@ -1976,8 +3081,9 @@
       }
 
       function markUserActive() {
+        var wasIdle = Date.now() - _lastActivity >= USER_IDLE_AFTER_MS;
         _lastActivity = Date.now();
-        syncPollTick();
+        if (wasIdle) syncPollTick();
       }
 
       window.addEventListener('pointerdown', markUserActive, { capture: true, passive: true });
@@ -1990,12 +3096,10 @@
         var fn = getInvoke();
         if (fn) {
           fn('open_external_url', { url: url }).catch(function () {
-            fn('jump_to_external', { url: url }).catch(function () {
-              window.open(url, '_blank');
-            });
+            showToast('Blocked unsupported external link');
           });
         } else {
-          window.open(url, '_blank');
+          showToast('External link blocked: native bridge unavailable');
         }
       };
 
